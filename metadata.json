@@ -1,0 +1,6 @@
+{
+  "name": "Flowra",
+  "description": "High-performance 120FPS multi-session Chromium browser engineered to run 5 concurrent Google AI Studio tabs and isolated PWAs with zero background throttling, persistent logins, offline Room bookmarks/history, and Brave-style downloads.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

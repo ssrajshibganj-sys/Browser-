@@ -1,0 +1,122 @@
+name: Build Signed Release APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      export_keystore_backup:
+        description: "Export auto-generated keystore backup if permanent secrets are not configured"
+        required: false
+        default: true
+        type: boolean
+
+jobs:
+  build-release-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+          cache: 'gradle'
+
+      - name: Accept Android SDK licenses and prepare Gradle wrapper & .env
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          if [ ! -f ./gradlew ]; then
+            gradle wrapper --gradle-version 9.3.1
+          fi
+          chmod +x ./gradlew
+          test -f .env || (test -f .env.example && cp .env.example .env) || touch .env
+
+      - name: Prepare Release Keystore
+        id: keystore
+        env:
+          SECRET_KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          SECRET_STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          SECRET_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          KEYSTORE_FILE="${{ github.workspace }}/my-upload-key.jks"
+          if [ -n "$SECRET_KEYSTORE_BASE64" ] && [ -n "$SECRET_STORE_PASSWORD" ] && [ -n "$SECRET_KEY_PASSWORD" ]; then
+            echo "Using configured GitHub Secrets upload keystore."
+            printf '%s' "$SECRET_KEYSTORE_BASE64" | tr -d '\n\r ' | base64 -d > "$KEYSTORE_FILE"
+            {
+              echo "KEYSTORE_PATH=$KEYSTORE_FILE"
+              echo "STORE_PASSWORD=$SECRET_STORE_PASSWORD"
+              echo "KEY_PASSWORD=$SECRET_KEY_PASSWORD"
+            } >> "$GITHUB_ENV"
+            echo "generated_backup=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "GitHub Secrets not set — generating a zero-setup RSA 2048-bit PKCS12 upload keystore."
+            GEN_PASSWORD=$(openssl rand -hex 16)
+            echo "::add-mask::$GEN_PASSWORD"
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_FILE" \
+              -storetype PKCS12 \
+              -alias upload \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass "$GEN_PASSWORD" \
+              -keypass "$GEN_PASSWORD" \
+              -dname "CN=Flowra, OU=Mobile, O=Flowra, L=Dhaka, S=Dhaka, C=BD"
+
+            {
+              echo "KEYSTORE_PATH=$KEYSTORE_FILE"
+              echo "STORE_PASSWORD=$GEN_PASSWORD"
+              echo "KEY_PASSWORD=$GEN_PASSWORD"
+            } >> "$GITHUB_ENV"
+
+            mkdir -p keystore-backup
+            cp "$KEYSTORE_FILE" keystore-backup/my-upload-key.jks
+            base64 -w 0 "$KEYSTORE_FILE" > keystore-backup/KEYSTORE_BASE64.txt
+            cat > keystore-backup/SETUP_SECRETS_README.txt <<EOF
+          Flowra Release Upload Keystore Backup (KEEP PRIVATE)
+          ===================================================
+          A fresh RSA 2048-bit PKCS12 upload keystore was auto-generated for this build.
+
+          To keep signing future updates with the same key (so Android updates in-place
+          without requiring uninstall), add these 3 secrets in your GitHub Repository under:
+          Settings -> Secrets and variables -> Actions -> New repository secret
+
+          1. KEYSTORE_BASE64
+          Paste the entire single-line contents of keystore-backup/KEYSTORE_BASE64.txt
+
+          2. STORE_PASSWORD
+          $GEN_PASSWORD
+
+          3. KEY_PASSWORD
+          $GEN_PASSWORD
+
+          Key Alias (configured in app/build.gradle.kts): upload
+          EOF
+            echo "generated_backup=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build Signed Release APK
+        run: ./gradlew :app:assembleRelease --no-daemon --stacktrace
+
+      - name: Package Release APK Output
+        run: |
+          mkdir -p release-output
+          cp app/build/outputs/apk/release/app-release.apk release-output/Flowra-Release.apk
+          ls -lh release-output/Flowra-Release.apk
+
+      - name: Upload Signed Release APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Flowra-Release-APK
+          path: release-output/Flowra-Release.apk
+          retention-days: 14
+
+      - name: Upload Auto-Generated Keystore Backup Artifact
+        if: inputs.export_keystore_backup && steps.keystore.outputs.generated_backup == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Flowra-Keystore-Backup-KEEP-PRIVATE
+          path: keystore-backup/
+          retention-days: 3
