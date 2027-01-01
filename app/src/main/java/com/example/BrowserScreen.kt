@@ -295,12 +295,12 @@ fun BrowserScreen(
                     )
                 }
 
-                // Floating Bot Progress HUD while watching Claude or running AI Studio TTS
+                // Compact, freely draggable Floating Bot Progress HUD over the browser viewport
                 ClaudeTtsBotFloatingHud(
                     state = botState,
                     onOpenSheet = { showBotSheet = true },
                     onStop = { botManager.stopBot() },
-                    modifier = Modifier.align(Alignment.BottomCenter)
+                    modifier = Modifier.fillMaxSize()
                 )
 
                 // 6. Toggleable 3-Dot Overflow Menu Overlay (clean bottom viewport, tap 3-dot to show/hide)

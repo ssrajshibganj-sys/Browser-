@@ -1,5 +1,5 @@
 (function () {
-  var BOT_VERSION = 3;
+  var BOT_VERSION = 4;
   if (window.__FlowraTtsBot && window.__FlowraTtsBot.__version === BOT_VERSION) {
     return;
   }
@@ -1833,72 +1833,348 @@
     return JSON.stringify({ ok: res.clicked, disabled: false, x: res.x, y: res.y, vw: res.vw, vh: res.vh });
   }
 
-  function findGeminiFileOpenButtons() {
-    var all = queryAllDeep('button, [role="button"]').filter(isVisible);
-    var results = [];
-    for (var i = 0; i < all.length; i++) {
-      var btn = all[i];
-      var txt = normText(btn).toLowerCase();
-      if (txt === 'open') {
-        var r = btn.getBoundingClientRect();
-        if (r.top > 70 && r.width >= 36 && r.width <= 130 && r.height >= 22 && r.height <= 64) {
-          // Verify parent card looks like a file/JSON/code card (e.g. WORD_TIMING / JSON)
-          var card = btn.closest('div, section, article, mat-card') || btn.parentElement;
-          var cardTxt = card ? normText(card).toLowerCase() : '';
-          if (
-            cardTxt.indexOf('json') !== -1 ||
-            cardTxt.indexOf('word_timing') !== -1 ||
-            cardTxt.indexOf('srt') !== -1 ||
-            cardTxt.indexOf('open') !== -1
-          ) {
-            results.push({ btn: btn, top: r.top + window.scrollY, cardTxt: cardTxt.slice(0, 80) });
+  function isDisplayedInDom(el) {
+    if (!el || el.nodeType !== 1) return false;
+    var style;
+    try {
+      style = window.getComputedStyle(el);
+    } catch (e) {
+      return false;
+    }
+    if (
+      !style ||
+      style.display === 'none' ||
+      style.visibility === 'hidden' ||
+      parseFloat(style.opacity || '1') === 0
+    ) {
+      return false;
+    }
+    var rect = el.getBoundingClientRect();
+    return rect.width > 2 && rect.height > 2;
+  }
+
+  function scrollGeminiChatToBottom() {
+    try {
+      var candidates = queryAllDeep('infinite-scroller, .chat-history, [class*="chat-history"], [class*="conversation-container"], main');
+      var bestScroller = null;
+      var bestScrollable = 0;
+      for (var i = 0; i < candidates.length; i++) {
+        var el = candidates[i];
+        var diff = (el.scrollHeight || 0) - (el.clientHeight || 0);
+        if (diff > 60 && diff > bestScrollable) {
+          var st = window.getComputedStyle(el);
+          if (st && (st.overflowY === 'auto' || st.overflowY === 'scroll' || st.overflowY === 'overlay' || el.tagName.toLowerCase() === 'infinite-scroller')) {
+            bestScrollable = diff;
+            bestScroller = el;
           }
         }
       }
+      if (bestScroller) {
+        bestScroller.scrollTop = bestScroller.scrollHeight;
+      } else {
+        window.scrollTo(0, document.body.scrollHeight);
+      }
+      return true;
+    } catch (e) {
+      return false;
     }
-    results.sort(function (a, b) { return a.top - b.top; });
+  }
+
+  function findGeminiFileOpenButtons() {
+    var all = queryAllDeep('button, [role="button"], immersive-entry-chip, [class*="immersive-entry-chip"], [class*="artifact-card"], [data-test-id*="artifact"]').filter(isDisplayedInDom);
+    var results = [];
+    var seenBtns = new Set();
+
+    for (var i = 0; i < all.length; i++) {
+      var btn = all[i];
+      var tag = (btn.tagName || '').toLowerCase();
+      var txt = normText(btn).toLowerCase();
+      var aria = (btn.getAttribute('aria-label') || '').toLowerCase();
+      var r = btn.getBoundingClientRect();
+
+      // Skip top navbar buttons and sidebar items
+      if (r.width < 28 || r.height < 18) continue;
+
+      var isExplicitOpenBtn =
+        (txt === 'open' ||
+          txt === 'view' ||
+          txt === 'open_in_new open' ||
+          txt === 'open canvas' ||
+          (/^(open_in_new|article|code|description|draft)\s+open$/.test(txt)) ||
+          (aria.indexOf('open') !== -1 && (aria.indexOf('canvas') !== -1 || aria.indexOf('code') !== -1 || aria.indexOf('file') !== -1 || aria.indexOf('document') !== -1 || aria.indexOf('word_timing') !== -1 || aria.indexOf('srt') !== -1 || aria.indexOf('json') !== -1))) &&
+        r.width <= 190 &&
+        r.height <= 74;
+
+      var isChipCard =
+        (tag === 'immersive-entry-chip' ||
+          (btn.className || '').toString().toLowerCase().indexOf('immersive-entry-chip') !== -1 ||
+          (btn.className || '').toString().toLowerCase().indexOf('artifact-card') !== -1) &&
+        r.width >= 120 &&
+        r.height >= 36 &&
+        r.height <= 220;
+
+      if (!isExplicitOpenBtn && !isChipCard) continue;
+
+      // Avoid matching sidebar / menu / settings buttons
+      if (txt.indexOf('open menu') !== -1 || aria.indexOf('menu') !== -1 || aria.indexOf('sidebar') !== -1 || aria.indexOf('new tab') !== -1 || aria.indexOf('settings') !== -1) {
+        continue;
+      }
+
+      var clickTarget = btn;
+      if (isChipCard) {
+        var innerOpen = btn.querySelector ? btn.querySelector('button, [role="button"]') : null;
+        if (innerOpen && isDisplayedInDom(innerOpen)) {
+          clickTarget = innerOpen;
+        }
+      }
+      if (seenBtns.has(clickTarget)) continue;
+
+      var card = clickTarget.closest('immersive-entry-chip, [class*="immersive"], [class*="artifact"], [class*="code-block"], mat-card, section, article, div') || clickTarget.parentElement;
+      // Walk up slightly if immediate wrapper only contains the word "Open"
+      if (card && normText(card).length < 14 && card.parentElement) {
+        card = card.parentElement;
+      }
+      var cardTxt = card ? normText(card) : normText(clickTarget);
+      var cardLower = cardTxt.toLowerCase();
+
+      if (
+        isChipCard ||
+        cardLower.indexOf('json') !== -1 ||
+        cardLower.indexOf('word_timing') !== -1 ||
+        cardLower.indexOf('wor') !== -1 ||
+        cardLower.indexOf('srt') !== -1 ||
+        cardLower.indexOf('timing') !== -1 ||
+        cardLower.indexOf('subtitle') !== -1 ||
+        cardLower.indexOf('code') !== -1 ||
+        cardLower.indexOf('canvas') !== -1 ||
+        cardLower.indexOf('open') !== -1
+      ) {
+        seenBtns.add(clickTarget);
+        results.push({
+          btn: clickTarget,
+          docTop: Math.round(r.top + window.scrollY),
+          cardTxt: cardTxt.slice(0, 120)
+        });
+      }
+    }
+
+    results.sort(function (a, b) { return a.docTop - b.docTop; });
     return results;
   }
 
-  function isGeminiGenerating() {
+  function findGeminiResponseTurns() {
+    var primary = queryAllDeep('model-response, .response-container, [data-test-id*="model-response"]').filter(isDisplayedInDom);
+    if (primary.length === 0) {
+      primary = queryAllDeep('message-content, .model-response-text').filter(isDisplayedInDom);
+    }
+    // Deduplicate nested containers so each assistant turn is counted once
+    var topLevel = [];
+    for (var i = 0; i < primary.length; i++) {
+      var el = primary[i];
+      var nested = false;
+      for (var j = 0; j < primary.length; j++) {
+        if (i !== j && primary[j].contains(el)) {
+          nested = true;
+          break;
+        }
+      }
+      if (!nested) topLevel.push(el);
+    }
+    return topLevel;
+  }
+
+  function hasTurnCompletedActionBar(turnEl) {
+    if (!turnEl) return false;
+    var root = turnEl.parentElement || turnEl;
+    var btns = queryAllDeep('button, [role="button"]', root).filter(isDisplayedInDom);
+    var hits = 0;
+    for (var i = 0; i < btns.length; i++) {
+      var aria = (btns[i].getAttribute('aria-label') || '').toLowerCase();
+      var tooltip = (btns[i].getAttribute('mattooltip') || btns[i].getAttribute('title') || '').toLowerCase();
+      var combined = aria + ' ' + tooltip;
+      if (
+        combined.indexOf('good response') !== -1 ||
+        combined.indexOf('bad response') !== -1 ||
+        combined.indexOf('thumbs up') !== -1 ||
+        combined.indexOf('thumb_up') !== -1 ||
+        combined.indexOf('copy response') !== -1 ||
+        combined.indexOf('share & export') !== -1 ||
+        combined.indexOf('share and export') !== -1 ||
+        combined.indexOf('modify response') !== -1 ||
+        combined.indexOf('more options') !== -1 ||
+        combined.indexOf('redo') !== -1 ||
+        combined.indexOf('listen') !== -1
+      ) {
+        hits++;
+      }
+    }
+    return hits >= 2;
+  }
+
+  function findGeminiInlineCodeBlocks() {
+    var nodes = queryAllDeep('pre code, pre, code-block .code-block-decoration + div, code-block pre, .code-container pre').filter(isDisplayedInDom);
+    var results = [];
+    var seen = new Set();
+    for (var i = 0; i < nodes.length; i++) {
+      var el = nodes[i];
+      if (el.closest && el.closest('.cm-editor, [class*="immersive-editor"]')) continue;
+      if (seen.has(el)) continue;
+      var txt = (el.innerText || el.textContent || '').trim();
+      if (txt.length < 30) continue;
+      var looksLikeTimingOrSrt =
+        txt.indexOf('-->') !== -1 ||
+        txt.indexOf('"start"') !== -1 ||
+        txt.indexOf('"end"') !== -1 ||
+        txt.indexOf('"word"') !== -1 ||
+        txt.indexOf('"words"') !== -1 ||
+        txt.indexOf('"text"') !== -1 ||
+        txt.indexOf('[') === 0 ||
+        txt.indexOf('{') === 0;
+      if (!looksLikeTimingOrSrt) continue;
+      seen.add(el);
+      var r = el.getBoundingClientRect();
+      results.push({
+        el: el,
+        text: txt,
+        docTop: Math.round(r.top + window.scrollY)
+      });
+    }
+    results.sort(function (a, b) { return a.docTop - b.docTop; });
+    return results;
+  }
+
+  function detectComposerStopAndIdle() {
     var buttons = queryAllDeep('button, [role="button"]').filter(isInViewport);
+    var hasActiveStopBtn = false;
+    var hasComposerIdleBtn = false;
+
     for (var i = 0; i < buttons.length; i++) {
-      var aria = (buttons[i].getAttribute('aria-label') || '').toLowerCase();
-      var txt = normText(buttons[i]).toLowerCase();
-      if (aria.indexOf('stop response') !== -1 || aria === 'stop' || txt === 'stop response' || txt === 'stop generating') {
+      var btn = buttons[i];
+      if (isButtonDisabled(btn)) continue;
+      var r = btn.getBoundingClientRect();
+      // Gemini's Stop / Send / Mic button always sits in the bottom-right composer zone
+      if (r.top < window.innerHeight * 0.45 || r.right < window.innerWidth * 0.55) continue;
+      if (r.width > 88 || r.height > 88) continue;
+
+      var aria = (btn.getAttribute('aria-label') || '').toLowerCase();
+      var tooltip = (btn.getAttribute('mattooltip') || btn.getAttribute('title') || '').toLowerCase();
+      var txt = normText(btn).toLowerCase();
+      var html = (btn.innerHTML || '').toLowerCase();
+      var combined = aria + ' ' + tooltip + ' ' + txt;
+
+      if (
+        combined.indexOf('stop response') !== -1 ||
+        combined.indexOf('stop generating') !== -1 ||
+        aria === 'stop' ||
+        tooltip === 'stop' ||
+        txt === 'stop' ||
+        (html.indexOf('stop-icon') !== -1 && combined.indexOf('send') === -1)
+      ) {
+        hasActiveStopBtn = true;
+      } else if (
+        combined.indexOf('microphone') !== -1 ||
+        combined.indexOf('use microphone') !== -1 ||
+        combined.indexOf('send message') !== -1 ||
+        combined.indexOf('submit') !== -1 ||
+        combined.indexOf('live') !== -1 ||
+        aria === 'send'
+      ) {
+        hasComposerIdleBtn = true;
+      }
+    }
+
+    return {
+      hasActiveStopBtn: hasActiveStopBtn,
+      hasComposerIdleBtn: hasComposerIdleBtn
+    };
+  }
+
+  function isGeminiGenerating(latestTurn, latestTurnHasActionBar) {
+    var composer = detectComposerStopAndIdle();
+    if (composer.hasActiveStopBtn) {
+      return true;
+    }
+
+    // If composer shows Mic/Send AND latest turn already has its completed action bar, generation is definitely done
+    if (composer.hasComposerIdleBtn && latestTurnHasActionBar) {
+      return false;
+    }
+
+    // Check active progress/spinner inside the latest turn only
+    if (latestTurn && !latestTurnHasActionBar) {
+      var spinners = queryAllDeep('mat-progress-bar, mat-spinner, [role="progressbar"], .loading-indicator, [class*="thinking-indicator"]', latestTurn).filter(isDisplayedInDom);
+      if (spinners.length > 0 && !composer.hasComposerIdleBtn) {
         return true;
       }
     }
+
     return false;
+  }
+
+  function makeCompactSignature(str) {
+    if (!str) return '';
+    var s = str.replace(/\s+/g, ' ').trim();
+    if (s.length <= 160) return s.length + ':' + s;
+    return s.length + ':' + s.slice(0, 80) + '|' + s.slice(-80);
   }
 
   function geminiInspectChatState() {
     var openCards = findGeminiFileOpenButtons();
-    var responses = queryAllDeep('model-response, message-content, .model-response-text, [data-test-id*="response"]').filter(isVisible);
-    var generating = isGeminiGenerating();
+    var turns = findGeminiResponseTurns();
+    var inlineCodes = findGeminiInlineCodeBlocks();
+
+    var latestTurn = turns.length > 0 ? turns[turns.length - 1] : null;
+    var latestTurnHasActionBar = hasTurnCompletedActionBar(latestTurn);
+    var composer = detectComposerStopAndIdle();
+    var generating = isGeminiGenerating(latestTurn, latestTurnHasActionBar);
     var viewerOpen = isGeminiViewerOpen();
+
+    var lastTurnText = latestTurn ? normText(latestTurn) : '';
+    var lastCardText = openCards.length > 0 ? openCards[openCards.length - 1].cardTxt : '';
+    var lastCodeText = inlineCodes.length > 0 ? inlineCodes[inlineCodes.length - 1].text : '';
+
+    var viewerLen = 0;
+    if (viewerOpen) {
+      try {
+        var vInfo = extractViewerTextInternal();
+        viewerLen = vInfo.text.length;
+      } catch (e) {}
+    }
+
     return JSON.stringify({
       isGenerating: generating,
-      responseCount: responses.length,
+      composerIdle: composer.hasComposerIdleBtn && !composer.hasActiveStopBtn,
+      responseCount: turns.length,
       openCardCount: openCards.length,
-      latestCardText: openCards.length > 0 ? openCards[openCards.length - 1].cardTxt : '',
-      viewerOpen: viewerOpen
+      inlineCodeCount: inlineCodes.length,
+      latestTurnHasActionBar: latestTurnHasActionBar,
+      lastTurnSignature: makeCompactSignature(lastTurnText),
+      lastCardSignature: openCards.length + '#' + makeCompactSignature(lastCardText),
+      lastCodeSignature: inlineCodes.length + '#' + makeCompactSignature(lastCodeText),
+      latestCardText: lastCardText,
+      viewerOpen: viewerOpen,
+      viewerContentLength: viewerLen
     });
+  }
+
+  function geminiScrollChatToBottom() {
+    var ok = scrollGeminiChatToBottom();
+    return JSON.stringify({ ok: ok });
   }
 
   function geminiClickLatestOpenCard() {
     if (isGeminiViewerOpen()) {
       return JSON.stringify({ ok: true, alreadyOpen: true });
     }
-    // Scroll main chat container to bottom first so newest card is visible
-    try {
-      window.scrollTo(0, document.body.scrollHeight);
-    } catch (e) {}
+    scrollGeminiChatToBottom();
     var cards = findGeminiFileOpenButtons();
     if (cards.length === 0) {
-      return JSON.stringify({ ok: false, reason: 'No JSON/file card with Open button found yet' });
+      return JSON.stringify({ ok: false, reason: 'No JSON/SRT file card with Open button found yet' });
     }
     var latest = cards[cards.length - 1];
+    try {
+      latest.btn.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+    } catch (e) {}
     var res = simulateSingleClick(latest.btn);
     return JSON.stringify({
       ok: res.clicked,
@@ -1914,101 +2190,243 @@
     var btns = queryAllDeep('button, [role="button"]').filter(isInViewport);
     for (var i = 0; i < btns.length; i++) {
       var t = normText(btns[i]).toLowerCase();
-      if (t === 'export' || t.indexOf('export ') === 0) {
-        var r = btns[i].getBoundingClientRect();
-        if (r.top < 360) return true;
+      var aria = (btns[i].getAttribute('aria-label') || '').toLowerCase();
+      var r = btns[i].getBoundingClientRect();
+      if (r.top < 360) {
+        if (
+          t === 'export' ||
+          t.indexOf('export ') === 0 ||
+          t === 'share & export' ||
+          aria.indexOf('copy contents') !== -1 ||
+          aria.indexOf('close canvas') !== -1 ||
+          aria.indexOf('close immersive') !== -1
+        ) {
+          return true;
+        }
       }
     }
-    var editors = queryAllDeep('.cm-editor, .cm-content, code-viewer, [class*="immersive-editor"]').filter(isInViewport);
+    var editors = queryAllDeep('.cm-editor, .cm-content, code-viewer, immersive-editor, [class*="immersive-editor"], .monaco-editor').filter(isInViewport);
     return editors.length > 0;
   }
 
-  /**
-   * 3-layer FULL untruncated JSON/SRT text extractor for Gemini's opened file viewer:
-   * Layer 1: CodeMirror 6 internal doc state (returns 100% of all lines even if virtualized!)
-   * Layer 2: Full DOM <pre> / <code> / .cm-content text
-   * Layer 3: Also locates any Copy button so Kotlin can read full text from Android Clipboard if needed.
-   */
-  function geminiExtractOpenedFileContent() {
+  function readCodeMirrorDoc(rootEl) {
+    if (!rootEl) return '';
+    var candidates = [rootEl];
+    if (rootEl.parentElement) candidates.push(rootEl.parentElement);
+    try {
+      var descendants = rootEl.querySelectorAll('.cm-content, .cm-scroller, .cm-line');
+      for (var d = 0; d < Math.min(descendants.length, 8); d++) {
+        candidates.push(descendants[d]);
+      }
+    } catch (e) {}
+
+    for (var i = 0; i < candidates.length; i++) {
+      var node = candidates[i];
+      try {
+        var view =
+          (node.cmView && (node.cmView.view || node.cmView.rootView)) ||
+          node.__cmView ||
+          node.cm ||
+          null;
+        if (view && view.state && view.state.doc && typeof view.state.doc.toString === 'function') {
+          var docStr = view.state.doc.toString().trim();
+          if (docStr.length > 0) return docStr;
+        }
+      } catch (e) {}
+    }
+    return '';
+  }
+
+  function extractViewerTextInternal() {
     var bestText = '';
+    var fromCmDoc = false;
     var title = '';
 
-    // Grab title near Export button (e.g. WORD_TIMING_...)
-    var headers = queryAllDeep('h1, h2, h3, div, span').filter(isInViewport);
+    // Grab title near viewer header (e.g. WORD_TIMING_..., *.json, *.srt)
+    var headers = queryAllDeep('h1, h2, h3, div, span, input').filter(isInViewport);
     for (var h = 0; h < headers.length; h++) {
-      var ht = normText(headers[h]);
-      if (ht.indexOf('WORD_TIMING') !== -1 || ht.indexOf('WOR') === 0 || ht.indexOf('.json') !== -1 || ht.indexOf('.srt') !== -1) {
+      var ht = headers[h].tagName && headers[h].tagName.toLowerCase() === 'input'
+        ? (headers[h].value || '').trim()
+        : normText(headers[h]);
+      if (
+        ht.indexOf('WORD_TIMING') !== -1 ||
+        ht.indexOf('WOR') === 0 ||
+        /\.json$/i.test(ht) ||
+        /\.srt$/i.test(ht) ||
+        /timing/i.test(ht)
+      ) {
         var hr = headers[h].getBoundingClientRect();
-        if (hr.top < 380 && ht.length <= 80) {
+        if (hr.top < 380 && ht.length >= 4 && ht.length <= 90) {
           title = ht;
           break;
         }
       }
     }
 
-    // Layer 1: Inspect CodeMirror 6 editors for full untruncated state.doc.toString()
-    var cmEditors = queryAllDeep('.cm-editor, .cm-content').filter(isVisible);
+    // Layer 1: CodeMirror 6 internal doc state (100% untruncated!)
+    var cmEditors = queryAllDeep('.cm-editor, .cm-content').filter(isDisplayedInDom);
     for (var c = 0; c < cmEditors.length; c++) {
-      var node = cmEditors[c];
-      try {
-        var view = (node.cmView && node.cmView.view) || node.__cmView || null;
-        if (!view && node.parentElement && node.parentElement.cmView) {
-          view = node.parentElement.cmView.view;
-        }
-        if (view && view.state && view.state.doc && typeof view.state.doc.toString === 'function') {
-          var fullDoc = view.state.doc.toString().trim();
-          if (fullDoc.length > bestText.length) {
-            bestText = fullDoc;
-          }
-        }
-      } catch (e) {}
-    }
-
-    // Layer 2: Read <pre>, <code>, .cm-content, [role="code"] text
-    var codeNodes = queryAllDeep('.cm-content, pre code, pre, code, [role="code"]').filter(isVisible);
-    for (var i = 0; i < codeNodes.length; i++) {
-      var txt = (codeNodes[i].innerText || codeNodes[i].textContent || '').trim();
-      if (txt.length > bestText.length && (txt.indexOf('"start"') !== -1 || txt.indexOf('"words"') !== -1 || txt.indexOf('[') === 0 || txt.indexOf('{') === 0 || txt.length > 80)) {
-        bestText = txt;
+      var fullDoc = readCodeMirrorDoc(cmEditors[c]);
+      if (fullDoc.length > bestText.length) {
+        bestText = fullDoc;
+        fromCmDoc = true;
       }
     }
 
-    // Check if looks complete (for JSON array/object, verify matching closing bracket)
-    var trimmed = bestText.trim();
-    var looksTruncated =
-      (trimmed.indexOf('[') === 0 && trimmed.slice(-1) !== ']') ||
-      (trimmed.indexOf('{') === 0 && trimmed.slice(-1) !== '}');
+    // Layer 2: Full DOM <pre> / <code> / .cm-content / textarea / [role="code"] text
+    if (!fromCmDoc) {
+      var codeNodes = queryAllDeep('.cm-content, code-viewer pre, immersive-editor pre, [class*="immersive-editor"] pre, pre code, pre, code, [role="code"], textarea').filter(isDisplayedInDom);
+      for (var i = 0; i < codeNodes.length; i++) {
+        var node = codeNodes[i];
+        var txt = (node.tagName && node.tagName.toLowerCase() === 'textarea'
+          ? (node.value || '')
+          : (node.innerText || node.textContent || '')).trim();
+        var looksRelevant =
+          txt.indexOf('-->') !== -1 ||
+          txt.indexOf('"start"') !== -1 ||
+          txt.indexOf('"words"') !== -1 ||
+          txt.indexOf('"word"') !== -1 ||
+          txt.indexOf('[') === 0 ||
+          txt.indexOf('{') === 0 ||
+          txt.length > 80;
+        if (txt.length > bestText.length && looksRelevant) {
+          bestText = txt;
+        }
+      }
+    }
 
+    var trimmed = bestText.trim();
+    var looksTruncated = false;
+    if (!fromCmDoc && trimmed.length > 0) {
+      if (
+        (trimmed.indexOf('[') === 0 && trimmed.slice(-1) !== ']') ||
+        (trimmed.indexOf('{') === 0 && trimmed.slice(-1) !== '}')
+      ) {
+        looksTruncated = true;
+      }
+      // Also detect virtualized CodeMirror scroller where DOM only holds visible slice
+      var scrollers = queryAllDeep('.cm-scroller').filter(isDisplayedInDom);
+      if (scrollers.length > 0 && scrollers[0].scrollHeight > scrollers[0].clientHeight * 1.45) {
+        looksTruncated = true;
+      }
+    }
+
+    return {
+      text: trimmed,
+      title: title || (trimmed.indexOf('-->') !== -1 ? 'SUBTITLES.srt' : 'WORD_TIMING.json'),
+      fromCmDoc: fromCmDoc,
+      looksTruncated: looksTruncated
+    };
+  }
+
+  /**
+   * 4-layer FULL untruncated JSON/SRT text extractor for Gemini's opened file viewer.
+   */
+  function geminiExtractOpenedFileContent() {
+    var extracted = extractViewerTextInternal();
     return JSON.stringify({
-      ok: trimmed.length >= 20,
+      ok: extracted.text.length >= 20,
       viewerOpen: isGeminiViewerOpen(),
-      title: title || 'WORD_TIMING.json',
-      length: trimmed.length,
-      looksTruncated: looksTruncated,
-      content: trimmed
+      title: extracted.title,
+      fromCmDoc: extracted.fromCmDoc,
+      length: extracted.text.length,
+      looksTruncated: extracted.looksTruncated,
+      content: extracted.text
     });
   }
 
-  function geminiClickViewerCopyOrExport() {
-    // 1. Check if a "Copy contents" / "Copy" menu item is already open under Export
-    var items = queryAllDeep('button, [role="menuitem"], [role="option"], div, span').filter(isInViewport);
-    for (var i = 0; i < items.length; i++) {
-      var txt = normText(items[i]).toLowerCase();
-      var aria = (items[i].getAttribute('aria-label') || '').toLowerCase();
-      if (txt === 'copy contents' || txt === 'copy code' || txt === 'copy' || aria === 'copy contents' || aria === 'copy code') {
-        var r = items[i].getBoundingClientRect();
-        if (r.top < 500) {
-          var res = simulateSingleClick(findClickableAncestor(items[i], 70), items[i]);
-          return JSON.stringify({ ok: res.clicked, copiedDirectly: true, x: res.x, y: res.y, vw: res.vw, vh: res.vh });
+  /**
+   * Fallback extractor when Gemini outputs SRT/JSON directly inside an inline code block (no Open card).
+   */
+  function geminiExtractInlineResponseCode() {
+    scrollGeminiChatToBottom();
+    var blocks = findGeminiInlineCodeBlocks();
+    if (blocks.length > 0) {
+      var latest = blocks[blocks.length - 1];
+      var txt = latest.text.trim();
+      var isSrt = txt.indexOf('-->') !== -1;
+      // Also look for an inline "Copy" button near this code block
+      var copyBtn = null;
+      var wrapper = latest.el.closest('code-block, .code-block, model-response, message-content') || latest.el.parentElement;
+      if (wrapper) {
+        var btns = queryAllDeep('button, [role="button"]', wrapper).filter(isDisplayedInDom);
+        for (var i = 0; i < btns.length; i++) {
+          var aria = (btns[i].getAttribute('aria-label') || '').toLowerCase();
+          var t = normText(btns[i]).toLowerCase();
+          if (aria.indexOf('copy') !== -1 || t === 'copy' || t === 'copy code') {
+            copyBtn = btns[i];
+            break;
+          }
         }
+      }
+      var copyPt = copyBtn ? getPointCoords(copyBtn) : { x: 0, y: 0, vw: window.innerWidth || 1, vh: window.innerHeight || 1 };
+      return JSON.stringify({
+        ok: txt.length >= 20,
+        title: isSrt ? 'SUBTITLES.srt' : 'WORD_TIMING.json',
+        length: txt.length,
+        hasCopyButton: !!copyBtn,
+        x: copyPt.x,
+        y: copyPt.y,
+        vw: copyPt.vw,
+        vh: copyPt.vh,
+        content: txt
+      });
+    }
+
+    // Last resort: check latest model response text itself if it looks like SRT or JSON
+    var turns = findGeminiResponseTurns();
+    if (turns.length > 0) {
+      var lastTxt = (turns[turns.length - 1].innerText || turns[turns.length - 1].textContent || '').trim();
+      if (lastTxt.length >= 25 && (lastTxt.indexOf('-->') !== -1 || lastTxt.indexOf('"start"') !== -1 || lastTxt.indexOf('"words"') !== -1)) {
+        return JSON.stringify({
+          ok: true,
+          title: lastTxt.indexOf('-->') !== -1 ? 'SUBTITLES.srt' : 'WORD_TIMING.json',
+          length: lastTxt.length,
+          hasCopyButton: false,
+          content: lastTxt
+        });
       }
     }
 
-    // 2. Otherwise click "Export" dropdown in the viewer header to reveal "Copy contents"
+    return JSON.stringify({ ok: false, reason: 'No inline SRT/JSON code block found in latest Gemini response' });
+  }
+
+  function geminiClickViewerCopyOrExport() {
+    // 1. Check if a "Copy contents" / "Copy code" / "Copy" menu item or viewer icon button is visible
+    var items = queryAllDeep('button, [role="menuitem"], [role="option"], div, span').filter(isInViewport);
+    for (var i = 0; i < items.length; i++) {
+      var el = items[i];
+      var txt = normText(el).toLowerCase();
+      var aria = (el.getAttribute('aria-label') || '').toLowerCase();
+      var tooltip = (el.getAttribute('mattooltip') || el.getAttribute('title') || '').toLowerCase();
+      var html = (el.innerHTML || '').toLowerCase();
+      var r = el.getBoundingClientRect();
+      if (r.top > 520) continue;
+
+      var isCopyAction =
+        txt === 'copy contents' ||
+        txt === 'copy code' ||
+        txt === 'copy' ||
+        aria === 'copy contents' ||
+        aria === 'copy code' ||
+        aria === 'copy' ||
+        aria.indexOf('copy contents') !== -1 ||
+        tooltip.indexOf('copy contents') !== -1 ||
+        tooltip === 'copy' ||
+        ((el.tagName || '').toLowerCase() === 'button' && r.top < 260 && (html.indexOf('content_copy') !== -1 || aria.indexOf('copy') !== -1));
+
+      if (isCopyAction) {
+        var res = simulateSingleClick(findClickableAncestor(el, 70), el);
+        return JSON.stringify({ ok: res.clicked, copiedDirectly: true, x: res.x, y: res.y, vw: res.vw, vh: res.vh });
+      }
+    }
+
+    // 2. Otherwise click "Export" / "Share & export" dropdown in the viewer header to reveal "Copy contents"
     var btns = queryAllDeep('button, [role="button"]').filter(isInViewport);
     for (var j = 0; j < btns.length; j++) {
       var t = normText(btns[j]).toLowerCase();
-      if (t === 'export' || t.indexOf('export ') === 0) {
+      var ba = (btns[j].getAttribute('aria-label') || '').toLowerCase();
+      if (t === 'export' || t.indexOf('export ') === 0 || t === 'share & export' || ba.indexOf('export') !== -1) {
         var br = btns[j].getBoundingClientRect();
         if (br.top < 360) {
           var er = simulateSingleClick(btns[j]);
@@ -2054,8 +2472,10 @@
     geminiTypePrompt: geminiTypePrompt,
     geminiClickSendButton: geminiClickSendButton,
     geminiInspectChatState: geminiInspectChatState,
+    geminiScrollChatToBottom: geminiScrollChatToBottom,
     geminiClickLatestOpenCard: geminiClickLatestOpenCard,
     geminiExtractOpenedFileContent: geminiExtractOpenedFileContent,
+    geminiExtractInlineResponseCode: geminiExtractInlineResponseCode,
     geminiClickViewerCopyOrExport: geminiClickViewerCopyOrExport
   };
 })();

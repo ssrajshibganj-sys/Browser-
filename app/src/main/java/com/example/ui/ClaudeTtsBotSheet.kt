@@ -1,19 +1,25 @@
 package com.example.ui
 
+import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -22,6 +28,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.DragIndicator
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.PlayArrow
@@ -41,16 +48,25 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -60,6 +76,7 @@ import com.example.bot.ClaudeTtsBotState
 import com.example.ui.theme.ChromeEmeraldShield
 import com.example.ui.theme.ChromeErrorRed
 import com.example.ui.theme.JetBrainsMonoFont
+import kotlin.math.roundToInt
 
 private data class PipelineStepDisplay(
     val minStepNumber: Int,
@@ -80,9 +97,13 @@ private val FULL_PIPELINE_STEPS = listOf(
     PipelineStepDisplay(17, 17, "9. Open & Copy full JSON", "Opens WORD_TIMING JSON & saves it in Bot section below")
 )
 
+private const val BOT_HUD_PREFS = "flowra_bot_hud_prefs"
+private const val BOT_HUD_KEY_X_FRAC = "hud_x_frac"
+private const val BOT_HUD_KEY_Y_FRAC = "hud_y_frac"
+
 /**
- * Compact floating HUD shown at the bottom of BrowserScreen while the bot is running
- * so the user can monitor progress across Claude, AI Studio, and Gemini and stop anytime.
+ * Compact, freely draggable floating Bot HUD pill shown over the browser viewport while the bot
+ * is running. Shows completed task count & current step number, and remembers wherever the user drags it.
  */
 @Composable
 fun ClaudeTtsBotFloatingHud(
@@ -93,60 +114,153 @@ fun ClaudeTtsBotFloatingHud(
 ) {
     if (!state.isBusy) return
 
-    Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        tonalElevation = 6.dp,
-        shadowElevation = 6.dp,
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 10.dp)
-            .clickable(onClick = onOpenSheet)
-            .testTag("claude_tts_bot_hud")
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
-        ) {
-            CircularProgressIndicator(
-                strokeWidth = 2.2.dp,
-                color = ChromeEmeraldShield,
-                modifier = Modifier.size(18.dp)
-            )
-            Spacer(modifier = Modifier.width(10.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = if (state.isWatchingClaude) {
-                        "Bot Watching Claude (Video ${state.videoNumber})"
-                    } else {
-                        "Step ${state.currentStep.stepNumber}/17 · ${state.currentStep.label}"
-                    },
-                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = state.statusMessage,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val prefs = remember(context) {
+        context.getSharedPreferences(BOT_HUD_PREFS, Context.MODE_PRIVATE)
+    }
+
+    BoxWithConstraints(modifier = modifier) {
+        val parentWidthPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+        val parentHeightPx = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+        val marginPx = with(density) { 8.dp.toPx() }
+
+        var hudWidthPx by remember { mutableIntStateOf(0) }
+        var hudHeightPx by remember { mutableIntStateOf(0) }
+        var initialized by remember { mutableStateOf(false) }
+        var isDragging by remember { mutableStateOf(false) }
+
+        var offsetX by remember { mutableFloatStateOf(marginPx) }
+        var offsetY by remember { mutableFloatStateOf(marginPx) }
+
+        val maxX = (parentWidthPx - hudWidthPx - marginPx).coerceAtLeast(marginPx)
+        val maxY = (parentHeightPx - hudHeightPx - marginPx).coerceAtLeast(marginPx)
+        val latestMaxX by rememberUpdatedState(maxX)
+        val latestMaxY by rememberUpdatedState(maxY)
+
+        LaunchedEffect(hudWidthPx, hudHeightPx, parentWidthPx, parentHeightPx) {
+            if (hudWidthPx > 0 && hudHeightPx > 0) {
+                if (!initialized) {
+                    val savedXFrac = prefs.getFloat(BOT_HUD_KEY_X_FRAC, 0.96f).coerceIn(0f, 1f)
+                    val savedYFrac = prefs.getFloat(BOT_HUD_KEY_Y_FRAC, 0.14f).coerceIn(0f, 1f)
+                    offsetX = (marginPx + (maxX - marginPx) * savedXFrac).coerceIn(marginPx, maxX)
+                    offsetY = (marginPx + (maxY - marginPx) * savedYFrac).coerceIn(marginPx, maxY)
+                    initialized = true
+                } else {
+                    offsetX = offsetX.coerceIn(marginPx, maxX)
+                    offsetY = offsetY.coerceIn(marginPx, maxY)
+                }
             }
-            Spacer(modifier = Modifier.width(8.dp))
-            IconButton(
-                onClick = onStop,
-                modifier = Modifier
-                    .size(34.dp)
-                    .clip(CircleShape)
-                    .background(ChromeErrorRed.copy(alpha = 0.16f))
+        }
+
+        val currentStepNum = state.currentStep.stepNumber.coerceIn(1, 17)
+        val completedSteps = (currentStepNum - 1).coerceAtLeast(0)
+        val compactCounterLabel = if (state.isWatchingClaude) {
+            "Watch · V${state.videoNumber}"
+        } else {
+            "Done $completedSteps · #$currentStepNum/17"
+        }
+
+        Surface(
+            shape = RoundedCornerShape(22.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.96f),
+            tonalElevation = if (isDragging) 10.dp else 6.dp,
+            shadowElevation = if (isDragging) 12.dp else 6.dp,
+            modifier = Modifier
+                .offset { IntOffset(offsetX.roundToInt(), offsetY.roundToInt()) }
+                .onSizeChanged { size ->
+                    hudWidthPx = size.width
+                    hudHeightPx = size.height
+                }
+                .wrapContentWidth()
+                .widthIn(min = 132.dp, max = 216.dp)
+                .border(
+                    width = 1.dp,
+                    color = if (isDragging) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        ChromeEmeraldShield.copy(alpha = 0.55f)
+                    },
+                    shape = RoundedCornerShape(22.dp)
+                )
+                .pointerInput(Unit) {
+                    detectDragGestures(
+                        onDragStart = { isDragging = true },
+                        onDragEnd = {
+                            isDragging = false
+                            val spanX = (latestMaxX - marginPx).coerceAtLeast(1f)
+                            val spanY = (latestMaxY - marginPx).coerceAtLeast(1f)
+                            prefs.edit()
+                                .putFloat(BOT_HUD_KEY_X_FRAC, ((offsetX - marginPx) / spanX).coerceIn(0f, 1f))
+                                .putFloat(BOT_HUD_KEY_Y_FRAC, ((offsetY - marginPx) / spanY).coerceIn(0f, 1f))
+                                .apply()
+                        },
+                        onDragCancel = { isDragging = false },
+                        onDrag = { change, dragAmount ->
+                            change.consume()
+                            offsetX = (offsetX + dragAmount.x).coerceIn(marginPx, latestMaxX)
+                            offsetY = (offsetY + dragAmount.y).coerceIn(marginPx, latestMaxY)
+                        }
+                    )
+                }
+                .clickable(onClick = onOpenSheet)
+                .testTag("claude_tts_bot_hud")
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(start = 6.dp, end = 6.dp, top = 5.dp, bottom = 5.dp)
             ) {
                 Icon(
-                    imageVector = Icons.Default.Stop,
-                    contentDescription = "Stop bot",
-                    tint = ChromeErrorRed,
-                    modifier = Modifier.size(18.dp)
+                    imageVector = Icons.Default.DragIndicator,
+                    contentDescription = "Drag bot status",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                    modifier = Modifier.size(14.dp)
                 )
+                Spacer(modifier = Modifier.width(3.dp))
+                CircularProgressIndicator(
+                    strokeWidth = 2.dp,
+                    color = ChromeEmeraldShield,
+                    modifier = Modifier.size(13.dp)
+                )
+                Spacer(modifier = Modifier.width(7.dp))
+                Column(modifier = Modifier.weight(1f, fill = false)) {
+                    Text(
+                        text = compactCounterLabel,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 11.sp,
+                            lineHeight = 13.sp
+                        ),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = state.currentStep.label,
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontSize = 9.5.sp,
+                            lineHeight = 11.sp
+                        ),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Spacer(modifier = Modifier.width(6.dp))
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(24.dp)
+                        .clip(CircleShape)
+                        .background(ChromeErrorRed.copy(alpha = 0.16f))
+                        .clickable(onClick = onStop)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Stop,
+                        contentDescription = "Stop bot",
+                        tint = ChromeErrorRed,
+                        modifier = Modifier.size(14.dp)
+                    )
+                }
             }
         }
     }
@@ -215,7 +329,7 @@ fun ClaudeTtsBotSheet(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "Video ${state.videoNumber} · ${state.targetVoiceName} · ${state.targetStyleName} · v3",
+                            text = "Video ${state.videoNumber} · ${state.targetVoiceName} · ${state.targetStyleName} · v4",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,

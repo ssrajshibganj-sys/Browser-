@@ -983,11 +983,17 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
         appendLog("Opened pinned Gemini chat '$chatName'.")
         delay(1400L) // Let chat history load cleanly
 
-        // Record baseline before uploading & sending so we only open the NEW JSON response card!
+        // Record full DOM baseline before uploading & sending so we reliably detect the NEW output even when old turns scroll out of view!
         ensureBotScriptInjected(geminiWebView)
+        evalBotJson(geminiWebView, "window.__FlowraTtsBot.geminiScrollChatToBottom()")
+        delay(300L)
         val baselineChat = evalBotJson(geminiWebView, "window.__FlowraTtsBot.geminiInspectChatState()")
         val baselineResponses = baselineChat?.optInt("responseCount", 0) ?: 0
         val baselineOpenCards = baselineChat?.optInt("openCardCount", 0) ?: 0
+        val baselineInlineCodes = baselineChat?.optInt("inlineCodeCount", 0) ?: 0
+        val baselineLastTurnSig = baselineChat?.optString("lastTurnSignature", "") ?: ""
+        val baselineLastCardSig = baselineChat?.optString("lastCardSignature", "") ?: ""
+        val baselineLastCodeSig = baselineChat?.optString("lastCodeSignature", "") ?: ""
 
         // Step 15: Silently auto-upload the downloaded audio file via WebView file-chooser hook!
         updateStep(BotStep.UPLOADING_AUDIO_TO_GEMINI, "Uploading ${audioDownload.fileName} to Gemini...")
@@ -1081,7 +1087,8 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                 delay(700L)
                 val postChat = evalBotJson(geminiWebView, "window.__FlowraTtsBot.geminiInspectChatState()")
                 if (postChat?.optBoolean("isGenerating", false) == true ||
-                    (postChat?.optInt("responseCount", 0) ?: 0) > baselineResponses
+                    (postChat?.optInt("responseCount", 0) ?: 0) > baselineResponses ||
+                    (postChat?.optString("lastTurnSignature", "") ?: "") != baselineLastTurnSig
                 ) {
                     sentPrompt = true
                     break
@@ -1099,103 +1106,182 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
             failBot("Could not tap Send in Gemini (audio upload may still be pending).")
             return
         }
-        appendLog("Sent audio + '$promptText' to Gemini! Waiting for word-timing JSON...")
+        appendLog("Sent audio + '$promptText' to Gemini! Waiting for SRT/JSON...")
 
-        // Step 16: Wait for Gemini to finish transcribing audio and output the new JSON file card
-        updateStep(BotStep.WAITING_FOR_GEMINI_JSON, "Waiting for Gemini to transcribe audio & create JSON...")
+        // Step 16: Wait for Gemini to finish transcribing audio and creating the new SRT/JSON output
+        updateStep(BotStep.WAITING_FOR_GEMINI_JSON, "Waiting for Gemini to finish SRT/JSON...")
         var sawGeminiWorking = false
         var stableCompleteTicks = 0
+        var unchangedSnapshotTicks = 0
+        var lastSnapshotKey = ""
+        var detectedHasNewCard = false
+        var detectedViewerOpen = false
+        var detectedHasNewInlineCode = false
 
-        // Poll up to ~8 minutes (transcribing 5+ min audio takes ~40-180s)
+        // Poll up to ~8 minutes (transcribing 5+ min audio takes ~30-180s)
         for (tick in 0 until 400) {
             delay(1200L)
             ensureBotScriptInjected(geminiWebView)
+            if (tick % 4 == 2 && !detectedViewerOpen) {
+                evalBotJson(geminiWebView, "window.__FlowraTtsBot.geminiScrollChatToBottom()")
+            }
             val chatState = evalBotJson(geminiWebView, "window.__FlowraTtsBot.geminiInspectChatState()") ?: continue
             val isGenerating = chatState.optBoolean("isGenerating", false)
+            val composerIdle = chatState.optBoolean("composerIdle", false)
             val respCount = chatState.optInt("responseCount", 0)
             val cardCount = chatState.optInt("openCardCount", 0)
+            val codeCount = chatState.optInt("inlineCodeCount", 0)
+            val latestTurnHasActionBar = chatState.optBoolean("latestTurnHasActionBar", false)
+            val lastTurnSig = chatState.optString("lastTurnSignature", "")
+            val lastCardSig = chatState.optString("lastCardSignature", "")
+            val lastCodeSig = chatState.optString("lastCodeSignature", "")
+            val viewerOpen = chatState.optBoolean("viewerOpen", false)
+            val viewerLen = chatState.optInt("viewerContentLength", 0)
 
-            if (isGenerating || respCount > baselineResponses || cardCount > baselineOpenCards) {
+            val hasNewTurn = respCount > baselineResponses || (lastTurnSig.isNotEmpty() && lastTurnSig != baselineLastTurnSig)
+            val hasNewCard = cardCount > baselineOpenCards || (lastCardSig.isNotEmpty() && lastCardSig != baselineLastCardSig && cardCount > 0)
+            val hasNewCode = codeCount > baselineInlineCodes || (lastCodeSig.isNotEmpty() && lastCodeSig != baselineLastCodeSig && codeCount > 0)
+            val hasNewViewerContent = viewerOpen && viewerLen >= 25
+            val hasNewOutput = hasNewCard || hasNewCode || hasNewViewerContent || hasNewTurn
+
+            detectedHasNewCard = hasNewCard
+            detectedViewerOpen = viewerOpen
+            detectedHasNewInlineCode = hasNewCode
+
+            if (isGenerating || hasNewOutput) {
                 sawGeminiWorking = true
+            }
+
+            val snapshotKey = "$lastTurnSig|$lastCardSig|$lastCodeSig|$viewerOpen:$viewerLen"
+            if (snapshotKey == lastSnapshotKey && hasNewOutput) {
+                unchangedSnapshotTicks++
+            } else {
+                lastSnapshotKey = snapshotKey
+                unchangedSnapshotTicks = 0
+            }
+
+            // Anti-stuck failsafe: if a new finished card/viewer/code/actionBar has been completely static for ~10s,
+            // don't stay stuck forever even if an unrelated element kept isGenerating=true.
+            val strongFinishSignal = hasNewCard || hasNewViewerContent || hasNewCode || latestTurnHasActionBar
+            if (hasNewOutput && strongFinishSignal && unchangedSnapshotTicks >= 8 && (composerIdle || latestTurnHasActionBar || hasNewViewerContent)) {
+                appendLog("Gemini output stabilized (card=$hasNewCard, viewer=$viewerOpen, code=$hasNewCode, actionBar=$latestTurnHasActionBar) — copying now!")
+                break
             }
 
             if (isGenerating) {
                 stableCompleteTicks = 0
                 if (tick % 8 == 0) {
                     _state.update {
-                        it.copy(statusMessage = "Gemini is transcribing audio & creating JSON... (${(tick * 12) / 10}s)")
+                        it.copy(statusMessage = "Gemini creating SRT/JSON... (${(tick * 12) / 10}s)")
                     }
                 }
                 continue
             }
 
-            if (sawGeminiWorking && (cardCount > baselineOpenCards || respCount > baselineResponses)) {
+            if (sawGeminiWorking && hasNewOutput && unchangedSnapshotTicks >= 1) {
                 stableCompleteTicks++
-                if (stableCompleteTicks >= 2) {
-                    appendLog("Gemini finished generating word-timing JSON file!")
+                val requiredTicks = if (hasNewCard || hasNewViewerContent || hasNewCode || latestTurnHasActionBar) 2 else 3
+                if (stableCompleteTicks >= requiredTicks) {
+                    appendLog("Gemini finished generating SRT/JSON! (card=$hasNewCard, viewer=$viewerOpen, code=$hasNewCode)")
                     break
                 }
+            } else {
+                stableCompleteTicks = 0
             }
         }
 
-        // Step 17: Open the latest JSON file card & copy the COMPLETE untruncated JSON!
-        updateStep(BotStep.COPYING_GEMINI_JSON, "Opening latest JSON file card in Gemini...")
-        val openedViewer = runActionWithVerifiedTransition(
-            webView = geminiWebView,
-            jsAction = "window.__FlowraTtsBot.geminiClickLatestOpenCard()",
-            stepLabel = "Gemini JSON Open button",
-            maxAttempts = 12,
-            verifyDelayMs = 800L
-        ) {
-            evalBotJson(geminiWebView, "window.__FlowraTtsBot.geminiInspectChatState()")?.optBoolean("viewerOpen", false) == true
+        // Step 17: Open the latest file card (if not already open or inline) & copy COMPLETE untruncated content!
+        updateStep(BotStep.COPYING_GEMINI_JSON, "Opening & copying full SRT/JSON from Gemini...")
+        ensureBotScriptInjected(geminiWebView)
+        var currentState = evalBotJson(geminiWebView, "window.__FlowraTtsBot.geminiInspectChatState()")
+        var viewerAlreadyOpen = currentState?.optBoolean("viewerOpen", false) == true
+        val hasAnyOpenCard = (currentState?.optInt("openCardCount", 0) ?: 0) > 0 || detectedHasNewCard
+
+        var openedViewer = viewerAlreadyOpen
+        if (!openedViewer && hasAnyOpenCard) {
+            openedViewer = runActionWithVerifiedTransition(
+                webView = geminiWebView,
+                jsAction = "window.__FlowraTtsBot.geminiClickLatestOpenCard()",
+                stepLabel = "Gemini SRT/JSON Open button",
+                maxAttempts = 8,
+                verifyDelayMs = 800L
+            ) {
+                evalBotJson(geminiWebView, "window.__FlowraTtsBot.geminiInspectChatState()")?.optBoolean("viewerOpen", false) == true
+            }
         }
-        if (!openedViewer) {
-            failBot("Gemini replied, but could not open the JSON file card.")
-            return
-        }
-        appendLog("Opened JSON file viewer in Gemini. Copying full content...")
-        delay(900L)
 
         var extractedTitle = "WORD_TIMING.json"
         var extractedContent = ""
 
-        for (attempt in 0 until 6) {
-            ensureBotScriptInjected(geminiWebView)
-            val extractRes = evalBotJson(geminiWebView, "window.__FlowraTtsBot.geminiExtractOpenedFileContent()")
-            if (extractRes?.optBoolean("ok", false) == true) {
-                val content = extractRes.optString("content", "").trim()
-                val title = extractRes.optString("title", "").trim()
-                val looksTruncated = extractRes.optBoolean("looksTruncated", false)
-                if (title.isNotBlank()) extractedTitle = title
-                if (content.length > extractedContent.length) {
-                    extractedContent = content
-                }
-                if (!looksTruncated && extractedContent.length >= 20) {
-                    break
-                }
+        if (openedViewer) {
+            appendLog("Gemini file viewer open — extracting complete content...")
+            delay(800L)
 
-                // If CodeMirror virtualized/truncated the DOM view, click Export -> Copy contents to grab 100% from Clipboard!
-                if (looksTruncated) {
-                    appendLog("JSON looks virtualized — using Export -> Copy contents for full file...")
-                    val clipBefore = readAndroidClipboard()
-                    val expRes = evalBotJson(geminiWebView, "window.__FlowraTtsBot.geminiClickViewerCopyOrExport()")
-                    delay(600L)
-                    if (expRes?.optBoolean("openedExport", false) == true) {
-                        evalBotJson(geminiWebView, "window.__FlowraTtsBot.geminiClickViewerCopyOrExport()")
-                        delay(600L)
+            for (attempt in 0 until 6) {
+                ensureBotScriptInjected(geminiWebView)
+                val extractRes = evalBotJson(geminiWebView, "window.__FlowraTtsBot.geminiExtractOpenedFileContent()")
+                if (extractRes?.optBoolean("ok", false) == true) {
+                    val content = extractRes.optString("content", "").trim()
+                    val title = extractRes.optString("title", "").trim()
+                    val looksTruncated = extractRes.optBoolean("looksTruncated", false)
+                    val fromCmDoc = extractRes.optBoolean("fromCmDoc", false)
+                    if (title.isNotBlank()) extractedTitle = title
+                    if (content.length > extractedContent.length) {
+                        extractedContent = content
                     }
-                    val clipAfter = readAndroidClipboard()
-                    if (clipAfter.isNotBlank() && clipAfter != clipBefore && clipAfter.length > extractedContent.length) {
-                        extractedContent = clipAfter.trim()
+                    if ((fromCmDoc || !looksTruncated) && extractedContent.length >= 20) {
                         break
                     }
+
+                    // If CodeMirror virtualized/truncated the DOM view, click Copy or Export -> Copy contents for 100% via Clipboard!
+                    if (looksTruncated) {
+                        appendLog("File looks virtualized — clicking Copy / Export -> Copy contents...")
+                        val clipBefore = readAndroidClipboard()
+                        val expRes = evalBotJson(geminiWebView, "window.__FlowraTtsBot.geminiClickViewerCopyOrExport()")
+                        delay(600L)
+                        if (expRes?.optBoolean("openedExport", false) == true) {
+                            val copyRes = evalBotJson(geminiWebView, "window.__FlowraTtsBot.geminiClickViewerCopyOrExport()")
+                            delay(600L)
+                            if (copyRes != null && copyRes.optDouble("x", 0.0) > 0.0 && readAndroidClipboard() == clipBefore) {
+                                performNativeWebViewTap(geminiWebView, copyRes)
+                                delay(600L)
+                            }
+                        } else if (expRes != null && expRes.optDouble("x", 0.0) > 0.0 && readAndroidClipboard() == clipBefore) {
+                            performNativeWebViewTap(geminiWebView, expRes)
+                            delay(600L)
+                        }
+                        val clipAfter = readAndroidClipboard()
+                        if (clipAfter.isNotBlank() && clipAfter != clipBefore && clipAfter.length >= extractedContent.length) {
+                            extractedContent = clipAfter.trim()
+                            break
+                        }
+                    }
                 }
+                delay(700L)
             }
-            delay(700L)
+        }
+
+        // Fallback: if viewer wasn't used (or Gemini emitted an inline SRT/JSON code block right in chat!), extract it directly!
+        if (extractedContent.length < 20) {
+            appendLog("Checking inline SRT/JSON code block in Gemini response...")
+            for (attempt in 0 until 4) {
+                ensureBotScriptInjected(geminiWebView)
+                val inlineRes = evalBotJson(geminiWebView, "window.__FlowraTtsBot.geminiExtractInlineResponseCode()")
+                if (inlineRes?.optBoolean("ok", false) == true) {
+                    val content = inlineRes.optString("content", "").trim()
+                    val title = inlineRes.optString("title", "").trim()
+                    if (title.isNotBlank()) extractedTitle = title
+                    if (content.length > extractedContent.length) {
+                        extractedContent = content
+                    }
+                    if (extractedContent.length >= 20) break
+                }
+                delay(600L)
+            }
         }
 
         if (extractedContent.length < 15) {
-            failBot("Opened JSON viewer in Gemini, but could not read its text content.")
+            failBot("Gemini finished, but could not read the SRT/JSON text content.")
             return
         }
 
