@@ -56,7 +56,15 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
     private val botScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var activeJob: Job? = null
 
-    private val _state = MutableStateFlow(ClaudeTtsBotState())
+    private val prefs = appContext.getSharedPreferences(BOT_PREFS_NAME, Context.MODE_PRIVATE)
+
+    private val _state = MutableStateFlow(
+        ClaudeTtsBotState(
+            claudePromptScript = prefs.getString(KEY_CLAUDE_PROMPT_SCRIPT, "") ?: "",
+            arenaMainPrompt = prefs.getString(KEY_ARENA_MAIN_PROMPT, "") ?: "",
+            arenaAutoSend = prefs.getBoolean(KEY_ARENA_AUTO_SEND, true)
+        )
+    )
     val state: StateFlow<ClaudeTtsBotState> = _state.asStateFlow()
 
     @Volatile
@@ -76,7 +84,12 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
         const val CLAUDE_DEFAULT_URL = "https://claude.ai/new"
         const val AI_STUDIO_DEFAULT_URL = "https://aistudio.google.com/prompts/new_chat"
         const val GEMINI_DEFAULT_URL = "https://gemini.google.com/app"
-        private const val BOT_JS_VERSION = 3
+        const val ARENA_DEFAULT_URL = "https://arena.ai"
+        private const val BOT_JS_VERSION = 6
+        private const val BOT_PREFS_NAME = "flowra_bot_prefs"
+        private const val KEY_CLAUDE_PROMPT_SCRIPT = "claude_prompt_script"
+        private const val KEY_ARENA_MAIN_PROMPT = "arena_main_prompt"
+        private const val KEY_ARENA_AUTO_SEND = "arena_auto_send"
 
         @Volatile
         private var instance: ClaudeTtsBotManager? = null
@@ -91,7 +104,10 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
     fun isTabKeptAliveByBot(tabId: Int): Boolean {
         val current = _state.value
         if (!current.isBusy) return false
-        return tabId == current.claudeTabId || tabId == current.aiStudioTabId || tabId == current.geminiTabId
+        return tabId == current.claudeTabId ||
+            tabId == current.aiStudioTabId ||
+            tabId == current.geminiTabId ||
+            tabId == current.arenaTabId
     }
 
     /**
@@ -147,11 +163,13 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
         val claudeTab = tabs.firstOrNull { isClaudeUrl(it.url) }
         val aiStudioTab = tabs.firstOrNull { isAiStudioUrl(it.url) }
         val geminiTab = tabs.firstOrNull { isGeminiUrl(it.url) }
+        val arenaTab = tabs.firstOrNull { isArenaUrl(it.url) }
         _state.update {
             it.copy(
                 claudeTabId = claudeTab?.id,
                 aiStudioTabId = aiStudioTab?.id,
-                geminiTabId = geminiTab?.id
+                geminiTabId = geminiTab?.id,
+                arenaTabId = arenaTab?.id
             )
         }
     }
@@ -197,6 +215,18 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
         return webViewManager.activeTabId.value
     }
 
+    fun openOrFocusArenaTab(webViewManager: WebViewManager): Int? {
+        val existing = webViewManager.tabsState.value.firstOrNull { isArenaUrl(it.url) }
+        if (existing != null) {
+            webViewManager.selectTab(existing.id)
+            refreshDetectedTabs(webViewManager)
+            return existing.id
+        }
+        webViewManager.openNewTab(ARENA_DEFAULT_URL, isIncognito = false)
+        refreshDetectedTabs(webViewManager)
+        return webViewManager.activeTabId.value
+    }
+
     fun updateTargetModel(modelName: String, modelId: String) {
         _state.update {
             it.copy(
@@ -208,7 +238,7 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
 
     fun injectBotScriptIfApplicable(webView: WebView, url: String?) {
         if (url.isNullOrBlank()) return
-        if (!isClaudeUrl(url) && !isAiStudioUrl(url) && !isGeminiUrl(url)) return
+        if (!isClaudeUrl(url) && !isAiStudioUrl(url) && !isGeminiUrl(url) && !isArenaUrl(url)) return
         val js = loadBotAssetJs()
         if (js.isNotBlank()) {
             try {
@@ -237,6 +267,71 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
         appendLog("Bot stopped.")
     }
 
+    fun setSelectedPdf(uri: Uri, displayName: String, sizeBytes: Long) {
+        val safeName = displayName.trim().ifBlank { "document.pdf" }
+        _state.update {
+            it.copy(
+                selectedPdfName = safeName,
+                selectedPdfUri = uri.toString(),
+                selectedPdfSizeBytes = sizeBytes.coerceAtLeast(0L),
+                statusMessage = "PDF ready ($safeName). Tap 'Start PDF Automation' to auto-upload to Claude.",
+                errorMessage = null
+            )
+        }
+        appendLog("PDF selected in PDF Folder: $safeName (${(sizeBytes / 1024L).coerceAtLeast(1L)} KB)")
+    }
+
+    fun clearSelectedPdf() {
+        _state.update {
+            it.copy(
+                selectedPdfName = "",
+                selectedPdfUri = "",
+                selectedPdfSizeBytes = 0L
+            )
+        }
+    }
+
+    fun updateClaudePromptScript(text: String) {
+        prefs.edit().putString(KEY_CLAUDE_PROMPT_SCRIPT, text).apply()
+        _state.update { it.copy(claudePromptScript = text) }
+    }
+
+    fun updateArenaMainPrompt(text: String) {
+        prefs.edit().putString(KEY_ARENA_MAIN_PROMPT, text).apply()
+        _state.update { it.copy(arenaMainPrompt = text) }
+    }
+
+    fun updateArenaAutoSend(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_ARENA_AUTO_SEND, enabled).apply()
+        _state.update { it.copy(arenaAutoSend = enabled) }
+    }
+
+    fun runArenaStageWithLastOutput(webViewManager: WebViewManager) {
+        val srtText = _state.value.geminiOutputText.trim()
+        val title = _state.value.geminiOutputTitle.ifBlank { "WORD_TIMING.json" }
+        if (srtText.isBlank()) {
+            failBot("No copied SRT/JSON output yet. Run Gemini first or paste output.")
+            return
+        }
+        activeJob?.cancel()
+        activeJob = botScope.launch {
+            try {
+                _state.update {
+                    it.copy(
+                        isRunning = true,
+                        isWatchingClaude = false,
+                        errorMessage = null
+                    )
+                }
+                executeArenaStage(webViewManager, srtText, title)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failBot("Arena.ai step failed: ${e.message ?: "Unknown error"}")
+            }
+        }
+    }
+
     fun resetBot() {
         awaitingAudioDownload = false
         audioDownloadDeferred?.cancel()
@@ -252,10 +347,291 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                 targetStyleName = it.targetStyleName,
                 geminiChatName = it.geminiChatName,
                 geminiPromptText = it.geminiPromptText,
+                arenaTargetModel = it.arenaTargetModel,
+                arenaTargetModality = it.arenaTargetModality,
+                selectedPdfName = it.selectedPdfName,
+                selectedPdfUri = it.selectedPdfUri,
+                selectedPdfSizeBytes = it.selectedPdfSizeBytes,
+                claudePromptScript = it.claudePromptScript,
+                arenaMainPrompt = it.arenaMainPrompt,
+                arenaAutoSend = it.arenaAutoSend,
                 claudeTabId = it.claudeTabId,
                 aiStudioTabId = it.aiStudioTabId,
-                geminiTabId = it.geminiTabId
+                geminiTabId = it.geminiTabId,
+                arenaTabId = it.arenaTabId
             )
+        }
+    }
+
+    /**
+     * Full hands-free PDF -> Claude -> AI Studio TTS -> Gemini SRT/JSON automation:
+     * 1. Switches to Claude tab & silently uploads the PDF from PDF Folder.
+     * 2. Pastes the custom "Claude Script" prompt text & clicks the Send arrow icon.
+     * 3. Waits for Claude's new reply to finish, copies the script, and runs the entire
+     *    AI Studio (Algenib + Friendly + Auto-Pause + WAV Download) & Gemini (Srt file) pipeline.
+     */
+    fun startPdfFullAutomation(webViewManager: WebViewManager) {
+        val current = _state.value
+        if (!current.hasSelectedPdf) {
+            failBot("Please upload a PDF file in the PDF Folder section first.")
+            return
+        }
+        val pdfUri = try {
+            Uri.parse(current.selectedPdfUri)
+        } catch (_: Exception) {
+            failBot("Selected PDF file URI is invalid. Please pick the PDF again.")
+            return
+        }
+        val pdfName = current.selectedPdfName.ifBlank { "document.pdf" }
+        val customPrompt = current.claudePromptScript.trim()
+
+        activeJob?.cancel()
+        activeJob = botScope.launch {
+            try {
+                refreshDetectedTabs(webViewManager)
+                updateStep(BotStep.UPLOADING_PDF_TO_CLAUDE, "Opening Claude & uploading $pdfName...")
+                val claudeTabId = openOrFocusClaudeTab(webViewManager)
+                if (claudeTabId == null) {
+                    failBot("Could not open Claude tab.")
+                    return@launch
+                }
+                webViewManager.selectTab(claudeTabId)
+                webViewManager.reapplyActiveTabVisibility()
+
+                val claudeWebView = webViewManager.getWebViewForTab(claudeTabId)
+                if (claudeWebView == null) {
+                    failBot("Claude WebView is not ready yet.")
+                    return@launch
+                }
+
+                waitForPageReady(claudeWebView) { isClaudeUrl(it) }
+                delay(700L)
+
+                // Wait for Claude's prompt composer to be mounted (up to 15s)
+                var composerReady = false
+                for (waitTick in 0 until 20) {
+                    ensureBotScriptInjected(claudeWebView)
+                    val comp = evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeInspectComposer(${JSONObject.quote(pdfName)})")
+                    if (comp?.optBoolean("hasInput", false) == true) {
+                        composerReady = true
+                        break
+                    }
+                    delay(750L)
+                }
+                if (!composerReady) {
+                    failBot("Claude chat input was not found. Make sure you are signed in to claude.ai.")
+                    return@launch
+                }
+
+                // Capture Claude baseline BEFORE uploading/sending so we wait for the NEW reply!
+                val baseline = inspectClaude(claudeWebView)
+                val baselineMsgCount = baseline?.optInt("messageCount", 0) ?: 0
+                val baselineLength = baseline?.optInt("scriptLength", 0) ?: 0
+                val baselineLastSig = baseline?.optString("lastSignature", "") ?: ""
+
+                // Step 1: Silently auto-upload the picked PDF into Claude via WebView file-chooser hook
+                appendLog("Auto-uploading PDF ($pdfName) to Claude...")
+                armPendingAutoUploadUri(pdfUri)
+                var pdfAttached = false
+                try {
+                    for (attempt in 0 until 6) {
+                        if (pendingAutoUploadUriRef.get() == null) {
+                            pdfAttached = true
+                            break
+                        }
+                        ensureBotScriptInjected(claudeWebView)
+                        val trigRes = evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeTriggerFileUpload()")
+                        delay(600L)
+                        if (pendingAutoUploadUriRef.get() == null) {
+                            pdfAttached = true
+                            break
+                        }
+                        if (trigRes != null && trigRes.optBoolean("clickedAttachButton", false) && trigRes.optDouble("x", 0.0) > 0.0 && attempt >= 1) {
+                            performNativeWebViewTap(claudeWebView, trigRes)
+                            delay(600L)
+                        }
+                        if (pendingAutoUploadUriRef.get() == null) {
+                            pdfAttached = true
+                            break
+                        }
+                        val menuRes = evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeClickUploadFileMenuItem()")
+                        delay(700L)
+                        if (pendingAutoUploadUriRef.get() == null) {
+                            pdfAttached = true
+                            break
+                        }
+                        if (menuRes != null && menuRes.optDouble("x", 0.0) > 0.0) {
+                            appendLog("Retrying Claude upload menu with native touch tap...")
+                            performNativeWebViewTap(claudeWebView, menuRes)
+                            delay(800L)
+                            if (pendingAutoUploadUriRef.get() == null) {
+                                pdfAttached = true
+                                break
+                            }
+                        }
+                        delay(500L)
+                    }
+                } finally {
+                    if (!pdfAttached) {
+                        pendingAutoUploadUriRef.set(null)
+                    }
+                }
+
+                if (!pdfAttached) {
+                    failBot("Could not upload $pdfName into Claude automatically.")
+                    return@launch
+                }
+                appendLog("PDF attached to Claude! Waiting for Claude to finish processing PDF...")
+
+                // Wait briefly for attachment chip to render in Claude composer
+                val quotedPdfName = JSONObject.quote(pdfName)
+                for (attTick in 0 until 10) {
+                    delay(500L)
+                    val comp = evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeInspectComposer($quotedPdfName)")
+                    if (comp?.optBoolean("hasAttachment", false) == true) {
+                        break
+                    }
+                }
+                delay(1000L)
+
+                // Step 2: Paste custom "Claude Script" prompt (if provided) & click upward Send arrow icon
+                updateStep(
+                    BotStep.SENDING_CLAUDE_PROMPT,
+                    if (customPrompt.isNotBlank()) "Pasting Claude Script & tapping Send arrow..." else "Tapping Send arrow in Claude..."
+                )
+
+                if (customPrompt.isNotBlank()) {
+                    val quotedPrompt = JSONObject.quote(customPrompt)
+                    var typedOk = false
+                    for (attempt in 0 until 6) {
+                        ensureBotScriptInjected(claudeWebView)
+                        val typeRes = evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeTypePrompt($quotedPrompt)")
+                        if (typeRes?.optBoolean("ok", false) == true) {
+                            val verifyComp = evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeInspectComposer($quotedPdfName)")
+                            if ((verifyComp?.optInt("promptLength", 0) ?: 0) >= customPrompt.length.coerceAtMost(6)) {
+                                typedOk = true
+                                break
+                            }
+                        }
+                        if (typeRes != null && typeRes.optDouble("x", 0.0) > 0.0 && attempt >= 1) {
+                            copyToAndroidClipboard(customPrompt)
+                            performNativeWebViewTap(claudeWebView, typeRes)
+                            delay(250L)
+                            performNativeSelectAllAndPaste(claudeWebView)
+                            delay(450L)
+                            val verifyNative = evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeInspectComposer($quotedPdfName)")
+                            if ((verifyNative?.optInt("promptLength", 0) ?: 0) >= customPrompt.length.coerceAtMost(6)) {
+                                typedOk = true
+                                break
+                            }
+                        }
+                        delay(500L)
+                    }
+                    if (!typedOk) {
+                        failBot("PDF uploaded, but could not paste Claude Script text into Claude prompt box.")
+                        return@launch
+                    }
+                    appendLog("Pasted Claude Script (${customPrompt.length} chars) into Claude.")
+                    delay(500L)
+                }
+
+                // Wait for Claude's upward arrow Send button to become enabled (PDF upload ready) & click it!
+                var sentOk = false
+                for (attempt in 0 until 35) {
+                    ensureBotScriptInjected(claudeWebView)
+                    val sendRes = evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeClickSendButton()")
+                    if (sendRes?.optBoolean("ok", false) == true) {
+                        delay(750L)
+                        val postState = inspectClaude(claudeWebView)
+                        val postComp = evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeInspectComposer($quotedPdfName)")
+                        val startedStreaming = postState?.optBoolean("isStreaming", false) == true
+                        val promptCleared = customPrompt.isNotBlank() && (postComp?.optInt("promptLength", 1) ?: 1) == 0
+                        val msgIncreased = (postState?.optInt("messageCount", 0) ?: 0) > baselineMsgCount
+                        if (startedStreaming || promptCleared || msgIncreased) {
+                            sentOk = true
+                            break
+                        }
+                        if (sendRes.optDouble("x", 0.0) > 0.0) {
+                            appendLog("Retrying Claude Send arrow with native touch tap...")
+                            performNativeWebViewTap(claudeWebView, sendRes)
+                            delay(850L)
+                            val postNative = inspectClaude(claudeWebView)
+                            val postNativeComp = evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeInspectComposer($quotedPdfName)")
+                            if (postNative?.optBoolean("isStreaming", false) == true ||
+                                (customPrompt.isNotBlank() && (postNativeComp?.optInt("promptLength", 1) ?: 1) == 0) ||
+                                (postNative?.optInt("messageCount", 0) ?: 0) > baselineMsgCount
+                            ) {
+                                sentOk = true
+                                break
+                            }
+                        }
+                    }
+                    delay(1000L)
+                }
+
+                if (!sentOk) {
+                    failBot("Uploaded PDF & prompt to Claude, but could not trigger the Send arrow button.")
+                    return@launch
+                }
+                appendLog("Sent PDF + Claude Script to Claude! Waiting for Claude to finish generating script...")
+
+                // Step 3: Wait for Claude's NEW response to finish streaming -> copy -> run full AI Studio + Gemini pipeline!
+                updateStep(BotStep.WATCHING_CLAUDE, "Waiting for Claude to generate your script...")
+                var sawStreamingOrGrowth = false
+                var stableTicks = 0
+                var lastSeenScript = ""
+
+                for (tick in 0 until 600) {
+                    delay(1000L)
+                    val wv = webViewManager.getWebViewForTab(claudeTabId) ?: continue
+                    ensureBotScriptInjected(wv)
+                    val snapshot = inspectClaude(wv) ?: continue
+                    val isStreaming = snapshot.optBoolean("isStreaming", false)
+                    val msgCount = snapshot.optInt("messageCount", 0)
+                    val lastSig = snapshot.optString("lastSignature", "")
+                    val script = snapshot.optString("fullScript", "").trim()
+
+                    val hasNewReply =
+                        msgCount > baselineMsgCount ||
+                            (lastSig.isNotEmpty() && lastSig != baselineLastSig && script.length >= 25) ||
+                            (script.length > baselineLength + 30 && script.length >= 40)
+
+                    if (isStreaming || hasNewReply) {
+                        sawStreamingOrGrowth = true
+                    }
+
+                    if (isStreaming) {
+                        stableTicks = 0
+                        lastSeenScript = script
+                        if (tick % 4 == 0) {
+                            _state.update {
+                                it.copy(statusMessage = "Claude generating script (${script.length} chars)...")
+                            }
+                        }
+                        continue
+                    }
+
+                    if (sawStreamingOrGrowth && hasNewReply && script.length >= 25) {
+                        if (script == lastSeenScript) {
+                            stableTicks++
+                        } else {
+                            lastSeenScript = script
+                            stableTicks = 1
+                        }
+                        if (stableTicks >= 2) {
+                            appendLog("Claude finished generating script (${script.length} chars)! Starting AI Studio & Gemini...")
+                            executeFullAutomationPipeline(webViewManager, script)
+                            return@launch
+                        }
+                    }
+                }
+
+                failBot("Timed out waiting for Claude to finish generating the script.")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failBot("PDF automation failed: ${e.message ?: "Unknown error"}")
+            }
         }
     }
 
@@ -1285,20 +1661,239 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
             return
         }
 
-        // Save full JSON to Android Clipboard AND inside the Bot Sheet's dedicated Gemini Output section!
+        // Save full SRT/JSON to Android Clipboard AND inside the Bot Sheet's dedicated Gemini Output section!
         copyToAndroidClipboard(extractedContent)
         val lines = extractedContent.lines().size
-        appendLog("Copied complete $extractedTitle ($lines lines / ${extractedContent.length} chars) into Bot section & clipboard!")
+        appendLog("Copied complete $extractedTitle ($lines lines / ${extractedContent.length} chars) into Bot section & clipboard! Switching to Arena.ai...")
+
+        _state.update {
+            it.copy(
+                geminiOutputTitle = extractedTitle,
+                geminiOutputText = extractedContent
+            )
+        }
+
+        // =====================================================================
+        // STAGE C: ARENA.AI (arena.ai) -> NEW CHAT -> CODE (</>) + claude-sonnet-5.6 -> SRT + MAIN PROMPT
+        // =====================================================================
+        executeArenaStage(webViewManager, extractedContent, extractedTitle)
+    }
+
+    private suspend fun executeArenaStage(
+        webViewManager: WebViewManager,
+        srtOrJsonText: String,
+        outputTitle: String
+    ) {
+        val targetModel = _state.value.arenaTargetModel.ifBlank { "claude-sonnet-5.6" }
+        val safeModel = JSONObject.quote(targetModel)
+
+        // Step 20: Switch to Arena.ai tab (or open https://arena.ai if not already open)
+        updateStep(BotStep.SWITCHING_TO_ARENA, "Switching to Arena.ai tab...")
+        var arenaTabId = webViewManager.tabsState.value.firstOrNull { isArenaUrl(it.url) }?.id
+        if (arenaTabId == null) {
+            appendLog("Arena.ai tab not found — opening $ARENA_DEFAULT_URL in a new tab.")
+            webViewManager.openNewTab(ARENA_DEFAULT_URL, isIncognito = false)
+            delay(900L)
+            arenaTabId = webViewManager.activeTabId.value
+        } else {
+            webViewManager.selectTab(arenaTabId)
+        }
+
+        _state.update { it.copy(arenaTabId = arenaTabId) }
+        webViewManager.reapplyActiveTabVisibility()
+
+        val arenaWebView = webViewManager.getWebViewForTab(arenaTabId)
+        if (arenaWebView == null) {
+            failBot("Could not access Arena.ai WebView.")
+            return
+        }
+
+        waitForPageReady(arenaWebView) { isArenaUrl(it) }
+        delay(700L)
+
+        // Step 21: Always ensure a fresh "New Chat" before selecting model & pasting SRT/JSON!
+        updateStep(BotStep.OPENING_ARENA_NEW_CHAT, "Opening fresh New Chat on Arena.ai...")
+        ensureBotScriptInjected(arenaWebView)
+        val initialArena = evalBotJson(arenaWebView, "window.__FlowraTtsBot.arenaInspectState($safeModel)")
+        if (initialArena?.optBoolean("isNewChat", false) != true) {
+            val startedNewChat = runActionWithVerifiedTransition(
+                webView = arenaWebView,
+                jsAction = "window.__FlowraTtsBot.arenaStartNewChat()",
+                stepLabel = "Arena New Chat",
+                maxAttempts = 6,
+                verifyDelayMs = 700L
+            ) {
+                evalBotJson(arenaWebView, "window.__FlowraTtsBot.arenaInspectState($safeModel)")?.optBoolean("isNewChat", false) == true
+            }
+            if (!startedNewChat) {
+                appendLog("Loading $ARENA_DEFAULT_URL directly for a clean New Chat...")
+                arenaWebView.loadUrl(ARENA_DEFAULT_URL)
+                delay(1200L)
+                waitForPageReady(arenaWebView) { isArenaUrl(it) }
+                delay(600L)
+            }
+        }
+        appendLog("Arena.ai is ready on a fresh New Chat.")
+
+        // Step 22: Always select Code (</>) tab -> claude-sonnet-5.6, and verify Code modality is checked!
+        updateStep(BotStep.SELECTING_ARENA_MODEL, "Selecting Code (</>) & $targetModel on Arena.ai...")
+        ensureBotScriptInjected(arenaWebView)
+        val preModelState = evalBotJson(arenaWebView, "window.__FlowraTtsBot.arenaInspectState($safeModel)")
+        val alreadyRightModelAndCode =
+            preModelState?.optBoolean("isTargetModelActive", false) == true &&
+                preModelState.optBoolean("isCodeModalityActive", false)
+
+        if (!alreadyRightModelAndCode) {
+            val openedPicker = runActionWithVerifiedTransition(
+                webView = arenaWebView,
+                jsAction = "window.__FlowraTtsBot.arenaOpenModelPicker($safeModel)",
+                stepLabel = "Arena model picker",
+                maxAttempts = 8,
+                verifyDelayMs = 650L
+            ) {
+                evalBotJson(arenaWebView, "window.__FlowraTtsBot.arenaInspectState($safeModel)")?.optBoolean("isModelPickerOpen", false) == true
+            }
+            if (!openedPicker) {
+                failBot("Could not open Model picker on Arena.ai.")
+                return
+            }
+            delay(400L)
+
+            val selectedCodeTab = runActionWithVerifiedTransition(
+                webView = arenaWebView,
+                jsAction = "window.__FlowraTtsBot.arenaSelectCodeTabInPicker()",
+                stepLabel = "Arena Code (</>) tab",
+                maxAttempts = 6,
+                verifyDelayMs = 600L
+            ) {
+                evalBotJson(arenaWebView, "window.__FlowraTtsBot.arenaInspectState($safeModel)")?.optBoolean("isCodeTabActiveInPicker", false) == true
+            }
+            if (selectedCodeTab) {
+                appendLog("Selected Code (</>) category in Arena model picker.")
+            } else {
+                appendLog("Proceeding to search '$targetModel' directly in Arena model picker...")
+            }
+            delay(350L)
+
+            val selectedModel = runActionWithVerifiedTransition(
+                webView = arenaWebView,
+                jsAction = "window.__FlowraTtsBot.arenaSelectModelInPicker($safeModel)",
+                stepLabel = "Arena model $targetModel",
+                maxAttempts = 10,
+                verifyDelayMs = 700L
+            ) {
+                val st = evalBotJson(arenaWebView, "window.__FlowraTtsBot.arenaInspectState($safeModel)")
+                st?.optBoolean("isTargetModelActive", false) == true && st.optBoolean("isModelPickerOpen", true) == false
+            }
+            if (!selectedModel) {
+                failBot("Could not select '$targetModel' in Arena.ai model picker.")
+                return
+            }
+            appendLog("Selected model '$targetModel' on Arena.ai!")
+            delay(450L)
+        }
+
+        // Verify Code modality (</>) is definitely selected (as demonstrated at 01:58 in video)
+        val ensuredCodeModality = runActionWithVerifiedTransition(
+            webView = arenaWebView,
+            jsAction = "window.__FlowraTtsBot.arenaEnsureCodeModality()",
+            stepLabel = "Arena Code modality",
+            maxAttempts = 6,
+            verifyDelayMs = 550L
+        ) {
+            val st = evalBotJson(arenaWebView, "window.__FlowraTtsBot.arenaInspectState($safeModel)")
+            st?.optBoolean("isCodeModalityActive", false) == true && st.optBoolean("isModalityMenuOpen", true) == false
+        }
+        if (ensuredCodeModality) {
+            appendLog("Verified Code (</>) modality is active on Arena.ai.")
+        }
+        delay(450L)
+
+        // Step 23: Paste full SRT/JSON immediately followed by the user's Main Prompt!
+        val mainPrompt = _state.value.arenaMainPrompt.trim()
+        val combinedArenaText = if (mainPrompt.isNotBlank()) {
+            "${srtOrJsonText.trim()}\n\n$mainPrompt"
+        } else {
+            srtOrJsonText.trim()
+        }
+        val quotedCombined = JSONObject.quote(combinedArenaText)
+        updateStep(
+            BotStep.PASTING_ARENA_PROMPT,
+            if (mainPrompt.isNotBlank()) "Pasting SRT/JSON + Main Prompt into Arena.ai..." else "Pasting SRT/JSON into Arena.ai..."
+        )
+
+        var pastedOk = false
+        for (attempt in 0 until 6) {
+            ensureBotScriptInjected(arenaWebView)
+            val pasteRes = evalBotJson(arenaWebView, "window.__FlowraTtsBot.arenaPastePrompt($quotedCombined)")
+            if (pasteRes?.optBoolean("ok", false) == true) {
+                val verifySt = evalBotJson(arenaWebView, "window.__FlowraTtsBot.arenaInspectState($safeModel)")
+                if ((verifySt?.optInt("promptLength", 0) ?: 0) >= combinedArenaText.length.coerceAtMost(20)) {
+                    pastedOk = true
+                    break
+                }
+            }
+            if (pasteRes != null && pasteRes.optDouble("x", 0.0) > 0.0 && attempt >= 1) {
+                copyToAndroidClipboard(combinedArenaText)
+                performNativeWebViewTap(arenaWebView, pasteRes)
+                delay(250L)
+                performNativeSelectAllAndPaste(arenaWebView)
+                delay(500L)
+                val verifyNative = evalBotJson(arenaWebView, "window.__FlowraTtsBot.arenaInspectState($safeModel)")
+                if ((verifyNative?.optInt("promptLength", 0) ?: 0) >= combinedArenaText.length.coerceAtMost(20)) {
+                    pastedOk = true
+                    break
+                }
+            }
+            delay(500L)
+        }
+
+        if (!pastedOk) {
+            failBot("Selected $targetModel (Code) on Arena.ai, but could not paste SRT/JSON + Main Prompt.")
+            return
+        }
+        appendLog("Pasted $outputTitle + Main Prompt (${combinedArenaText.length} chars) into Arena.ai!")
+        delay(500L)
+
+        // Step 24: Optionally tap Send in Arena.ai if Auto-send is enabled
+        var arenaSent = false
+        if (_state.value.arenaAutoSend) {
+            updateStep(BotStep.SENDING_ARENA_PROMPT, "Sending prompt on Arena.ai...")
+            for (attempt in 0 until 6) {
+                ensureBotScriptInjected(arenaWebView)
+                val sendRes = evalBotJson(arenaWebView, "window.__FlowraTtsBot.arenaClickSendButton()")
+                if (sendRes?.optBoolean("ok", false) == true) {
+                    delay(700L)
+                    val postSt = evalBotJson(arenaWebView, "window.__FlowraTtsBot.arenaInspectState($safeModel)")
+                    if (postSt?.optBoolean("isNewChat", true) == false || (postSt?.optInt("promptLength", 1) ?: 1) == 0) {
+                        arenaSent = true
+                        break
+                    }
+                    if (sendRes.optDouble("x", 0.0) > 0.0) {
+                        performNativeWebViewTap(arenaWebView, sendRes)
+                        delay(700L)
+                        arenaSent = true
+                        break
+                    }
+                }
+                delay(600L)
+            }
+        }
+
+        val finalSummary = if (arenaSent) {
+            "All done! $outputTitle + Main Prompt sent to $targetModel (Code) on Arena.ai."
+        } else {
+            "All done! $outputTitle + Main Prompt pasted into $targetModel (Code) on Arena.ai."
+        }
+        appendLog(finalSummary)
 
         _state.update {
             it.copy(
                 isRunning = false,
                 isWatchingClaude = false,
                 currentStep = BotStep.COMPLETED_VIDEO_1,
-                geminiOutputTitle = extractedTitle,
-                geminiOutputText = extractedContent,
                 completedCount = it.completedCount + 1,
-                statusMessage = "All done! Audio downloaded & $extractedTitle ($lines lines) copied into Bot section.",
+                statusMessage = finalSummary,
                 errorMessage = null
             )
         }
@@ -1540,6 +2135,11 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
     internal fun isGeminiUrl(url: String?): Boolean {
         val lower = url?.lowercase().orEmpty()
         return lower.contains("gemini.google.com")
+    }
+
+    internal fun isArenaUrl(url: String?): Boolean {
+        val lower = url?.lowercase().orEmpty()
+        return lower.contains("arena.ai") || lower.contains("lmarena.ai")
     }
 
     internal fun sanitizeScriptText(raw: String): String {

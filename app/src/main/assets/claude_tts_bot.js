@@ -1,5 +1,5 @@
 (function () {
-  var BOT_VERSION = 4;
+  var BOT_VERSION = 6;
   if (window.__FlowraTtsBot && window.__FlowraTtsBot.__version === BOT_VERSION) {
     return;
   }
@@ -308,6 +308,26 @@
   // PART 1: CLAUDE.AI SCRIPT EXTRACTION & STREAMING MONITOR
   // ===========================================================================
 
+  function isElementDisplayedNoViewport(el) {
+    if (!el || el.nodeType !== 1) return false;
+    var style;
+    try {
+      style = window.getComputedStyle(el);
+    } catch (e) {
+      return false;
+    }
+    if (
+      !style ||
+      style.display === 'none' ||
+      style.visibility === 'hidden' ||
+      parseFloat(style.opacity || '1') === 0
+    ) {
+      return false;
+    }
+    var rect = el.getBoundingClientRect();
+    return rect.width > 2 && rect.height > 2;
+  }
+
   function getClaudeAssistantNodes() {
     var selectors = [
       '.font-claude-response',
@@ -319,12 +339,12 @@
       'div[data-test-render-count] .font-claude-response'
     ];
     for (var i = 0; i < selectors.length; i++) {
-      var list = Array.from(document.querySelectorAll(selectors[i])).filter(isVisible);
+      var list = Array.from(document.querySelectorAll(selectors[i])).filter(isElementDisplayedNoViewport);
       if (list.length > 0) {
         return list;
       }
     }
-    var copyBtns = Array.from(document.querySelectorAll('button[aria-label*="Copy" i], button[data-testid*="copy" i]')).filter(isVisible);
+    var copyBtns = Array.from(document.querySelectorAll('button[aria-label*="Copy" i], button[data-testid*="copy" i]')).filter(isElementDisplayedNoViewport);
     var candidates = [];
     for (var j = 0; j < copyBtns.length; j++) {
       var parent = copyBtns[j].closest('div[data-test-render-count], article, [class*="message"], [class*="turn"]');
@@ -337,7 +357,7 @@
 
   function cleanClaudeMessageText(node) {
     if (!node) return '';
-    var codeBlocks = Array.from(node.querySelectorAll('pre code')).filter(isVisible);
+    var codeBlocks = Array.from(node.querySelectorAll('pre code')).filter(isElementDisplayedNoViewport);
     if (codeBlocks.length > 0) {
       var longestCode = codeBlocks.reduce(function (best, cur) {
         var t = (cur.innerText || cur.textContent || '').trim();
@@ -373,6 +393,13 @@
     return false;
   }
 
+  function makeClaudeSignature(str) {
+    if (!str) return '';
+    var s = str.replace(/\s+/g, ' ').trim();
+    if (s.length <= 160) return s.length + ':' + s;
+    return s.length + ':' + s.slice(0, 80) + '|' + s.slice(-80);
+  }
+
   function inspectClaudeState() {
     var host = (window.location.hostname || '').toLowerCase();
     var isClaude = host.indexOf('claude.ai') !== -1;
@@ -384,7 +411,7 @@
     }
     if (isClaude && latestText.length < 40) {
       var artifact = document.querySelector('[data-testid*="artifact"] pre, [class*="artifact"] .whitespace-pre-wrap, [class*="artifact"] article');
-      if (artifact && isVisible(artifact)) {
+      if (artifact && isElementDisplayedNoViewport(artifact)) {
         var artText = (artifact.innerText || artifact.textContent || '').trim();
         if (artText.length > latestText.length) {
           latestText = artText;
@@ -397,7 +424,329 @@
       hasResponse: latestText.length >= 20,
       messageCount: nodes.length,
       scriptLength: latestText.length,
+      lastSignature: nodes.length + '#' + makeClaudeSignature(latestText),
       fullScript: latestText
+    });
+  }
+
+  function findClaudePromptInput() {
+    var selectors = [
+      'div.ProseMirror[contenteditable="true"]',
+      '[data-testid="chat-input"][contenteditable="true"]',
+      '[data-testid="chat-input"]',
+      'fieldset [contenteditable="true"]',
+      '[contenteditable="true"][role="textbox"]',
+      'textarea[placeholder*="Claude" i]',
+      'textarea[placeholder*="Reply" i]',
+      'textarea[placeholder*="How can I help" i]'
+    ];
+    for (var i = 0; i < selectors.length; i++) {
+      var list = queryAllDeep(selectors[i]).filter(isInViewport);
+      for (var j = 0; j < list.length; j++) {
+        var r = list[j].getBoundingClientRect();
+        if (r.width >= 100 && r.height >= 18) {
+          return list[j];
+        }
+      }
+    }
+    return null;
+  }
+
+  function findClaudeComposerRoot(inputEl) {
+    if (!inputEl) return document.body;
+    var root = inputEl.closest('fieldset, form, [data-testid*="composer"], [class*="composer"]');
+    if (root) return root;
+    var cur = inputEl.parentElement;
+    var depth = 0;
+    while (cur && cur !== document.body && depth < 6) {
+      var r = cur.getBoundingClientRect();
+      if (r.width >= window.innerWidth * 0.6 && r.height >= 64 && r.height <= window.innerHeight * 0.55) {
+        return cur;
+      }
+      cur = cur.parentElement;
+      depth++;
+    }
+    return document.body;
+  }
+
+  function findClaudeUploadMenuOption() {
+    var nodes = queryAllDeep('button, [role="menuitem"], [role="option"], [role="button"], li, div, span').filter(isInViewport);
+    var best = null;
+    var bestLen = 999;
+    for (var i = 0; i < nodes.length; i++) {
+      var el = nodes[i];
+      var txt = normText(el).toLowerCase();
+      if (
+        txt === 'upload a file' ||
+        txt === 'upload files' ||
+        txt === 'upload file' ||
+        txt === 'add files or photos' ||
+        txt === 'add files' ||
+        txt === 'upload from device' ||
+        (txt.indexOf('upload') !== -1 && txt.indexOf('file') !== -1 && txt.length < 36)
+      ) {
+        if (txt.length < bestLen) {
+          bestLen = txt.length;
+          best = el;
+        }
+      }
+    }
+    return best ? { target: findClickableAncestor(best, 80), labelEl: best } : null;
+  }
+
+  function findClaudeAttachButton(composerRoot) {
+    var scope = composerRoot || document;
+    var buttons = queryAllDeep('button, [role="button"]', scope).filter(isInViewport);
+    if (buttons.length === 0) {
+      buttons = queryAllDeep('button, [role="button"]').filter(isInViewport);
+    }
+    var best = null;
+    var bestScore = 0;
+    for (var i = 0; i < buttons.length; i++) {
+      var btn = buttons[i];
+      var r = btn.getBoundingClientRect();
+      if (r.width < 18 || r.width > 76 || r.height < 18 || r.height > 76) continue;
+      if (r.left > window.innerWidth * 0.55) continue;
+      var aria = (btn.getAttribute('aria-label') || '').toLowerCase();
+      var testId = (btn.getAttribute('data-testid') || '').toLowerCase();
+      var txt = normText(btn).toLowerCase();
+      var html = (btn.innerHTML || '').toLowerCase();
+      if (aria.indexOf('sidebar') !== -1 || aria.indexOf('menu') !== -1 || aria.indexOf('send') !== -1) continue;
+
+      var score = 0;
+      if (aria.indexOf('upload') !== -1 || aria.indexOf('attach') !== -1 || aria.indexOf('add file') !== -1 || aria.indexOf('add content') !== -1 || aria.indexOf('file') !== -1) {
+        score += 150;
+      }
+      if (testId.indexOf('upload') !== -1 || testId.indexOf('attach') !== -1 || testId.indexOf('file') !== -1 || testId.indexOf('input-menu') !== -1) {
+        score += 140;
+      }
+      if (txt === '+' || html.indexOf('paperclip') !== -1 || html.indexOf('plus') !== -1) {
+        score += 90;
+      }
+      if (r.left <= 110 && r.top >= window.innerHeight * 0.25) {
+        score += 40;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        best = btn;
+      }
+    }
+    return best;
+  }
+
+  function findClaudeSendArrowButton(composerRoot) {
+    var inputEl = findClaudePromptInput();
+    var inputRect = inputEl ? inputEl.getBoundingClientRect() : null;
+    var scope = composerRoot || findClaudeComposerRoot(inputEl);
+    var buttons = queryAllDeep('button, [role="button"]', scope).filter(isInViewport);
+    if (buttons.length === 0) {
+      buttons = queryAllDeep('button, [role="button"]').filter(isInViewport);
+    }
+
+    var best = null;
+    var bestScore = 0;
+    for (var i = 0; i < buttons.length; i++) {
+      var btn = buttons[i];
+      var r = btn.getBoundingClientRect();
+      if (r.width < 22 || r.width > 82 || r.height < 22 || r.height > 82) continue;
+      if (r.right < window.innerWidth * 0.55) continue;
+
+      var aria = (btn.getAttribute('aria-label') || '').toLowerCase();
+      var testId = (btn.getAttribute('data-testid') || '').toLowerCase();
+      var txt = normText(btn).toLowerCase();
+      var html = (btn.innerHTML || '').toLowerCase();
+
+      if (
+        aria.indexOf('stop') !== -1 ||
+        aria.indexOf('attach') !== -1 ||
+        aria.indexOf('upload') !== -1 ||
+        aria.indexOf('microphone') !== -1 ||
+        aria.indexOf('voice') !== -1 ||
+        aria.indexOf('model') !== -1 ||
+        aria.indexOf('style') !== -1 ||
+        aria.indexOf('tool') !== -1 ||
+        aria.indexOf('remove') !== -1 ||
+        aria.indexOf('close') !== -1
+      ) {
+        continue;
+      }
+
+      var score = 0;
+      if (aria === 'send message' || aria === 'send' || aria.indexOf('send message') !== -1 || aria.indexOf('submit') !== -1) {
+        score += 200;
+      } else if (aria.indexOf('send') !== -1) {
+        score += 150;
+      }
+      if (testId.indexOf('send') !== -1 || testId.indexOf('submit') !== -1) {
+        score += 170;
+      }
+      if (btn.getAttribute('type') === 'submit') {
+        score += 120;
+      }
+      if (html.indexOf('<svg') !== -1 && txt.length === 0) {
+        score += 60;
+      }
+      // Prefer the rightmost button sitting near the composer vertically
+      if (inputRect && Math.abs(r.top - inputRect.bottom) < 110 && r.left > window.innerWidth * 0.72) {
+        score += 75;
+      }
+      if (r.right >= window.innerWidth - 70) {
+        score += 35;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        best = btn;
+      }
+    }
+    return best;
+  }
+
+  function claudeInspectComposer(expectedPdfName) {
+    var inputEl = findClaudePromptInput();
+    var composerRoot = findClaudeComposerRoot(inputEl);
+    var sendBtn = findClaudeSendArrowButton(composerRoot);
+    var pdfLower = (expectedPdfName || '').toLowerCase();
+    var composerText = composerRoot ? normText(composerRoot).toLowerCase() : '';
+    var hasAttachmentChip = false;
+
+    if (composerRoot) {
+      var attNodes = queryAllDeep('[data-testid*="file"], [data-testid*="attachment"], [data-testid*="thumbnail"], button[aria-label*="Remove" i]', composerRoot).filter(isInViewport);
+      if (attNodes.length > 0) {
+        hasAttachmentChip = true;
+      }
+    }
+    if (!hasAttachmentChip && pdfLower && composerText.indexOf(pdfLower.replace(/\.pdf$/i, '').slice(0, 14)) !== -1) {
+      hasAttachmentChip = true;
+    }
+    if (!hasAttachmentChip && composerText.indexOf('.pdf') !== -1) {
+      hasAttachmentChip = true;
+    }
+
+    var promptVal = inputEl
+      ? ((inputEl.value !== undefined ? inputEl.value : (inputEl.innerText || inputEl.textContent || '')) || '').trim()
+      : '';
+
+    return JSON.stringify({
+      hasInput: !!inputEl,
+      promptLength: promptVal.length,
+      hasAttachment: hasAttachmentChip,
+      hasSendButton: !!sendBtn,
+      sendEnabled: !!(sendBtn && !isButtonDisabled(sendBtn)),
+      isStreaming: isClaudeStreaming()
+    });
+  }
+
+  function claudeTriggerFileUpload() {
+    var inputEl = findClaudePromptInput();
+    var composerRoot = findClaudeComposerRoot(inputEl);
+
+    // 1. Prefer triggering Claude's native hidden <input type="file"> directly (zero menu needed!)
+    var fileInputs = queryAllDeep('input[type="file"]', composerRoot);
+    if (fileInputs.length === 0) {
+      fileInputs = queryAllDeep('input[type="file"]');
+    }
+    for (var i = 0; i < fileInputs.length; i++) {
+      var fi = fileInputs[i];
+      if (!fi.disabled) {
+        try {
+          fi.click();
+          return JSON.stringify({ ok: true, clickedFileInputDirectly: true });
+        } catch (e) {}
+      }
+    }
+
+    // 2. If upload menu is already open, report it
+    if (findClaudeUploadMenuOption()) {
+      return JSON.stringify({ ok: true, menuAlreadyOpen: true });
+    }
+
+    // 3. Otherwise click Claude's + / Attach button
+    var attachBtn = findClaudeAttachButton(composerRoot);
+    if (attachBtn) {
+      var res = simulateSingleClick(attachBtn);
+      return JSON.stringify({
+        ok: res.clicked,
+        clickedAttachButton: true,
+        x: res.x,
+        y: res.y,
+        vw: res.vw,
+        vh: res.vh
+      });
+    }
+
+    return JSON.stringify({ ok: false, reason: 'Claude file upload input or attach button not found' });
+  }
+
+  function claudeClickUploadFileMenuItem() {
+    var opt = findClaudeUploadMenuOption();
+    if (opt) {
+      var res = simulateSingleClick(opt.target, opt.labelEl);
+      return JSON.stringify({
+        ok: res.clicked,
+        clickedMenuOption: true,
+        x: res.x,
+        y: res.y,
+        vw: res.vw,
+        vh: res.vh
+      });
+    }
+    var fileInputs = queryAllDeep('input[type="file"]');
+    if (fileInputs.length > 0) {
+      try {
+        fileInputs[fileInputs.length - 1].click();
+        return JSON.stringify({ ok: true, clickedFileInputDirectly: true });
+      } catch (e) {}
+    }
+    return JSON.stringify({ ok: false, reason: 'Claude upload menu option not found yet' });
+  }
+
+  function claudeTypePrompt(promptText) {
+    var box = findClaudePromptInput();
+    if (!box) {
+      return JSON.stringify({ ok: false, reason: 'Claude prompt box not found' });
+    }
+    var pt = getPointCoords(box, 0.4, 0.5);
+    simulateSingleClick(box, box, 0.4, 0.5);
+    var text = promptText || '';
+    var ok = setNativeInputValue(box, text);
+    var cur = ((box.value !== undefined ? box.value : (box.innerText || box.textContent || '')) || '').trim();
+    return JSON.stringify({
+      ok: ok && cur.length >= Math.min(4, text.trim().length),
+      textLength: cur.length,
+      x: pt.x,
+      y: pt.y,
+      vw: pt.vw,
+      vh: pt.vh
+    });
+  }
+
+  function claudeClickSendButton() {
+    var inputEl = findClaudePromptInput();
+    var composerRoot = findClaudeComposerRoot(inputEl);
+    var btn = findClaudeSendArrowButton(composerRoot);
+    if (!btn) {
+      return JSON.stringify({ ok: false, disabled: false, reason: 'Claude Send arrow button not found' });
+    }
+    if (isButtonDisabled(btn)) {
+      var ptDisabled = getPointCoords(btn);
+      return JSON.stringify({
+        ok: false,
+        disabled: true,
+        x: ptDisabled.x,
+        y: ptDisabled.y,
+        vw: ptDisabled.vw,
+        vh: ptDisabled.vh,
+        reason: 'Claude Send button is still disabled (PDF may still be uploading)'
+      });
+    }
+    var res = simulateSingleClick(btn);
+    return JSON.stringify({
+      ok: res.clicked,
+      disabled: false,
+      x: res.x,
+      y: res.y,
+      vw: res.vw,
+      vh: res.vh
     });
   }
 
@@ -2438,10 +2787,550 @@
     return JSON.stringify({ ok: false, reason: 'No Copy or Export button found in Gemini viewer' });
   }
 
+  // ===========================================================================
+  // PART 4: ARENA.AI (arena.ai) -> NEW CHAT -> CODE (</>) + claude-sonnet-5.6 -> SRT + MAIN PROMPT
+  // ===========================================================================
+
+  function findArenaPromptInput() {
+    var selectors = [
+      'textarea[placeholder*="Describe the website" i]',
+      'textarea[placeholder*="Ask anything" i]',
+      'textarea[placeholder*="Message" i]',
+      'textarea[placeholder*="build" i]',
+      'textarea',
+      '[contenteditable="true"][role="textbox"]'
+    ];
+    for (var i = 0; i < selectors.length; i++) {
+      var list = queryAllDeep(selectors[i]).filter(isInViewport);
+      for (var j = 0; j < list.length; j++) {
+        var el = list[j];
+        var ph = (el.getAttribute('placeholder') || '').toLowerCase();
+        if (ph.indexOf('search model') !== -1) continue;
+        var r = el.getBoundingClientRect();
+        if (r.width >= 120 && r.height >= 20 && r.top > window.innerHeight * 0.25) {
+          return el;
+        }
+      }
+    }
+    return null;
+  }
+
+  function findArenaComposerContainer(inputEl) {
+    if (!inputEl) return document.body;
+    var root = inputEl.closest('form, [class*="composer"], [class*="input-container"], [class*="prompt"]');
+    if (root) return root;
+    var cur = inputEl.parentElement;
+    var depth = 0;
+    while (cur && cur !== document.body && depth < 5) {
+      var r = cur.getBoundingClientRect();
+      if (r.width >= window.innerWidth * 0.7 && r.height >= 72 && r.height <= window.innerHeight * 0.55) {
+        return cur;
+      }
+      cur = cur.parentElement;
+      depth++;
+    }
+    return document.body;
+  }
+
+  function isArenaModelPickerOpen() {
+    var searchInputs = queryAllDeep('input[placeholder*="Search models" i], input[aria-label*="Search models" i]').filter(isInViewport);
+    if (searchInputs.length > 0) return true;
+    var nodes = queryAllDeep('div, span, h2, h3, p').filter(isInViewport);
+    for (var i = 0; i < nodes.length; i++) {
+      var t = normText(nodes[i]).toLowerCase();
+      if (t === 'top text models' || t === 'top code models' || t === 'top image models' || t === 'deselect all') {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isArenaCodeTabActiveInPicker() {
+    var nodes = queryAllDeep('div, span, h2, h3, p').filter(isInViewport);
+    for (var i = 0; i < nodes.length; i++) {
+      var t = normText(nodes[i]).toLowerCase();
+      if (t === 'top code models' || t.indexOf('top code models') === 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isArenaModalityMenuOpen() {
+    var nodes = queryAllDeep('div, span, button, [role="menuitem"], [role="option"]').filter(isInViewport);
+    for (var i = 0; i < nodes.length; i++) {
+      var t = normText(nodes[i]).toLowerCase();
+      if (t.indexOf('generate websites and apps') !== -1 || t.indexOf('auto-routes you to the right modality') !== -1) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function findArenaModelSelectorPill(composerRoot) {
+    var scope = composerRoot || findArenaComposerContainer(findArenaPromptInput());
+    var buttons = queryAllDeep('button, [role="button"]', scope).filter(isInViewport);
+    var best = null;
+    var bestScore = 0;
+
+    for (var i = 0; i < buttons.length; i++) {
+      var btn = buttons[i];
+      var r = btn.getBoundingClientRect();
+      if (r.width < 60 || r.height < 20 || r.height > 64) continue;
+      if (r.top < window.innerHeight * 0.45) continue;
+
+      var txt = normText(btn).toLowerCase();
+      if (!txt || txt.length > 64) continue;
+      if (txt === 'chat' || txt === 't' || txt === '+' || txt === 'auto' || txt === 'code' || txt === 'text' || txt === 'send') continue;
+
+      var score = 0;
+      if (
+        txt.indexOf('gemini') !== -1 ||
+        txt.indexOf('claude') !== -1 ||
+        txt.indexOf('gpt') !== -1 ||
+        txt.indexOf('deepseek') !== -1 ||
+        txt.indexOf('llama') !== -1 ||
+        txt.indexOf('qwen') !== -1 ||
+        txt.indexOf('kimi') !== -1 ||
+        txt.indexOf('mimo') !== -1 ||
+        txt.indexOf('minimax') !== -1 ||
+        txt.indexOf('sonnet') !== -1 ||
+        txt.indexOf('opus') !== -1 ||
+        txt.indexOf('max') !== -1 ||
+        /[a-z0-9]+-[a-z0-9.-]+/.test(txt)
+      ) {
+        score += 180;
+      }
+      if (r.left >= window.innerWidth * 0.30) score += 60;
+      if (r.width >= 95) score += 40;
+      if (score > bestScore) {
+        bestScore = score;
+        best = btn;
+      }
+    }
+    return best;
+  }
+
+  function findArenaModalityPill(composerRoot) {
+    var scope = composerRoot || findArenaComposerContainer(findArenaPromptInput());
+    var buttons = queryAllDeep('button, [role="button"]', scope).filter(isInViewport);
+    var chatRect = null;
+    for (var k = 0; k < buttons.length; k++) {
+      var ct = normText(buttons[k]).toLowerCase();
+      if (ct === 'chat' || ct.indexOf('chat') === 0) {
+        chatRect = buttons[k].getBoundingClientRect();
+        break;
+      }
+    }
+
+    var best = null;
+    var bestScore = 0;
+    for (var i = 0; i < buttons.length; i++) {
+      var btn = buttons[i];
+      var r = btn.getBoundingClientRect();
+      if (r.top < window.innerHeight * 0.45) continue;
+      if (r.width < 24 || r.width > 120 || r.height < 20 || r.height > 60) continue;
+
+      var txt = normText(btn).toLowerCase();
+      var aria = (btn.getAttribute('aria-label') || '').toLowerCase();
+      var html = (btn.innerHTML || '').toLowerCase();
+      if (txt === '+' || txt === 'chat' || txt.indexOf('claude') !== -1 || txt.indexOf('gemini') !== -1 || txt.indexOf('gpt') !== -1) continue;
+
+      var score = 0;
+      if (txt === 't' || txt === '</>' || txt === 'code' || txt === 'text' || txt === 'auto' || txt === 'image') {
+        score += 140;
+      }
+      if (aria.indexOf('modality') !== -1 || aria.indexOf('code') !== -1 || aria.indexOf('mode') !== -1) {
+        score += 120;
+      }
+      if (chatRect && Math.abs(r.top - chatRect.top) < 22 && r.left > chatRect.right - 6 && r.left - chatRect.right < 120) {
+        score += 130;
+      }
+      if (html.indexOf('chevron') !== -1 || html.indexOf('caret') !== -1 || html.indexOf('polyline') !== -1 || html.indexOf('<svg') !== -1) {
+        score += 25;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        best = btn;
+      }
+    }
+    return best;
+  }
+
+  function isArenaCodeModalityActive() {
+    var inputEl = findArenaPromptInput();
+    if (inputEl) {
+      var ph = (inputEl.getAttribute('placeholder') || '').toLowerCase();
+      if (ph.indexOf('website or app') !== -1 || ph.indexOf('want to build') !== -1 || ph.indexOf('code') !== -1) {
+        return true;
+      }
+    }
+    var modPill = findArenaModalityPill();
+    if (modPill) {
+      var txt = normText(modPill).toLowerCase();
+      var aria = (modPill.getAttribute('aria-label') || '').toLowerCase();
+      var html = (modPill.innerHTML || '').toLowerCase();
+      if (txt === '</>' || txt === 'code' || aria.indexOf('code') !== -1 || html.indexOf('code') !== -1) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isArenaOnNewChat() {
+    var nodes = queryAllDeep('h1, h2, h3, div, p').filter(isInViewport);
+    for (var i = 0; i < nodes.length; i++) {
+      var t = normText(nodes[i]).toLowerCase();
+      if (t === 'what would you like to do?' || t.indexOf('what would you like to do') !== -1) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function arenaInspectState(targetModel) {
+    var host = (window.location.hostname || '').toLowerCase();
+    var isArena = host.indexOf('arena.ai') !== -1 || host.indexOf('lmarena.ai') !== -1;
+    var targetLower = (targetModel || 'claude-sonnet-5.6').toLowerCase();
+    var inputEl = findArenaPromptInput();
+    var modelPill = findArenaModelSelectorPill();
+    var activeModelText = modelPill ? normText(modelPill) : '';
+    var isTargetModelActive = activeModelText.toLowerCase().indexOf(targetLower) !== -1;
+    var promptVal = inputEl
+      ? ((inputEl.value !== undefined ? inputEl.value : (inputEl.innerText || inputEl.textContent || '')) || '').trim()
+      : '';
+
+    return JSON.stringify({
+      isArena: isArena,
+      url: window.location.href,
+      isNewChat: isArenaOnNewChat(),
+      hasInput: !!inputEl,
+      promptLength: promptVal.length,
+      isModelPickerOpen: isArenaModelPickerOpen(),
+      isCodeTabActiveInPicker: isArenaCodeTabActiveInPicker(),
+      activeModelText: activeModelText,
+      isTargetModelActive: isTargetModelActive,
+      isCodeModalityActive: isArenaCodeModalityActive(),
+      isModalityMenuOpen: isArenaModalityMenuOpen()
+    });
+  }
+
+  function arenaStartNewChat() {
+    if (isArenaOnNewChat()) {
+      return JSON.stringify({ ok: true, alreadyNewChat: true });
+    }
+
+    // 1. Check if sidebar "New Chat" item is already visible
+    var items = queryAllDeep('a, button, [role="button"], div, span').filter(isInViewport);
+    for (var i = 0; i < items.length; i++) {
+      var t = normText(items[i]).toLowerCase();
+      var r = items[i].getBoundingClientRect();
+      if (t === 'new chat' && r.top < 240 && r.left < window.innerWidth * 0.7) {
+        var nr = simulateSingleClick(findClickableAncestor(items[i], 64), items[i]);
+        return JSON.stringify({ ok: nr.clicked, clickedSidebarNewChat: true, x: nr.x, y: nr.y, vw: nr.vw, vh: nr.vh });
+      }
+    }
+
+    // 2. Otherwise tap the top-right circle (+) New Chat icon button shown in the Arena header
+    var buttons = queryAllDeep('button, a, [role="button"]').filter(isInViewport);
+    var best = null;
+    var bestScore = 0;
+    for (var j = 0; j < buttons.length; j++) {
+      var btn = buttons[j];
+      var br = btn.getBoundingClientRect();
+      if (br.top < 0 || br.top > 130 || br.right < window.innerWidth * 0.72) continue;
+      if (br.width < 18 || br.width > 76 || br.height < 18 || br.height > 76) continue;
+      var aria = (btn.getAttribute('aria-label') || '').toLowerCase();
+      var title = (btn.getAttribute('title') || '').toLowerCase();
+      var html = (btn.innerHTML || '').toLowerCase();
+      var score = 40;
+      if (aria.indexOf('new chat') !== -1 || title.indexOf('new chat') !== -1 || aria.indexOf('new') !== -1) score += 160;
+      if (html.indexOf('plus') !== -1 || html.indexOf('message') !== -1 || html.indexOf('<svg') !== -1) score += 60;
+      if (br.right >= window.innerWidth - 70) score += 50;
+      if (score > bestScore) {
+        bestScore = score;
+        best = btn;
+      }
+    }
+    if (best) {
+      var res = simulateSingleClick(best);
+      return JSON.stringify({ ok: res.clicked, clickedTopRightNewChat: true, x: res.x, y: res.y, vw: res.vw, vh: res.vh });
+    }
+
+    return JSON.stringify({ ok: false, reason: 'Arena New Chat button not found' });
+  }
+
+  function arenaOpenModelPicker(targetModel) {
+    if (isArenaModelPickerOpen()) {
+      return JSON.stringify({ ok: true, alreadyOpen: true });
+    }
+    var pill = findArenaModelSelectorPill();
+    if (!pill) {
+      return JSON.stringify({ ok: false, reason: 'Arena model selector pill not found' });
+    }
+    var res = simulateSingleClick(pill);
+    return JSON.stringify({
+      ok: res.clicked,
+      x: res.x,
+      y: res.y,
+      vw: res.vw,
+      vh: res.vh,
+      matched: normText(pill).slice(0, 60)
+    });
+  }
+
+  function arenaSelectCodeTabInPicker() {
+    if (isArenaCodeTabActiveInPicker()) {
+      return JSON.stringify({ ok: true, alreadySelected: true });
+    }
+    if (!isArenaModelPickerOpen()) {
+      return JSON.stringify({ ok: false, reason: 'Arena model picker is not open' });
+    }
+
+    var buttons = queryAllDeep('button, [role="tab"], [role="button"]').filter(isInViewport);
+    var tTabRect = null;
+    var bestExplicit = null;
+
+    for (var i = 0; i < buttons.length; i++) {
+      var btn = buttons[i];
+      var r = btn.getBoundingClientRect();
+      if (r.top < 140 || r.top > window.innerHeight * 0.72) continue;
+      if (r.width < 32 || r.width > 140 || r.height < 24 || r.height > 70) continue;
+
+      var txt = normText(btn).toLowerCase();
+      var aria = (btn.getAttribute('aria-label') || '').toLowerCase();
+      var title = (btn.getAttribute('title') || '').toLowerCase();
+      var html = (btn.innerHTML || '').toLowerCase();
+
+      if (txt === 't' && r.left < window.innerWidth * 0.35) {
+        tTabRect = r;
+      }
+      if (
+        txt === '</>' ||
+        txt === 'code' ||
+        aria.indexOf('code') !== -1 ||
+        title.indexOf('code') !== -1 ||
+        html.indexOf('code') !== -1
+      ) {
+        bestExplicit = btn;
+      }
+    }
+
+    if (bestExplicit) {
+      var er = simulateSingleClick(bestExplicit);
+      return JSON.stringify({ ok: er.clicked, matchedExplicit: true, x: er.x, y: er.y, vw: er.vw, vh: er.vh });
+    }
+
+    // Positional match: the </> Code icon tab sits immediately to the right of the 'T' tab!
+    if (tTabRect) {
+      var nearest = null;
+      var nearestDx = 999;
+      for (var j = 0; j < buttons.length; j++) {
+        var b = buttons[j];
+        var br = b.getBoundingClientRect();
+        if (Math.abs(br.top - tTabRect.top) < 18 && br.left > tTabRect.right - 4 && br.width >= 32 && br.width <= 140) {
+          var dx = br.left - tTabRect.right;
+          if (dx < nearestDx) {
+            nearestDx = dx;
+            nearest = b;
+          }
+        }
+      }
+      if (nearest) {
+        var pr = simulateSingleClick(nearest);
+        return JSON.stringify({ ok: pr.clicked, matchedNextToT: true, x: pr.x, y: pr.y, vw: pr.vw, vh: pr.vh });
+      }
+    }
+
+    return JSON.stringify({ ok: false, reason: 'Arena </> Code category tab not found in model picker' });
+  }
+
+  function arenaSelectModelInPicker(targetModel) {
+    var desired = targetModel || 'claude-sonnet-5.6';
+    var desiredLower = desired.toLowerCase();
+
+    if (!isArenaModelPickerOpen()) {
+      var pill = findArenaModelSelectorPill();
+      if (pill && normText(pill).toLowerCase().indexOf(desiredLower) !== -1) {
+        return JSON.stringify({ ok: true, alreadySelected: true });
+      }
+      return JSON.stringify({ ok: false, reason: 'Arena model picker is not open' });
+    }
+
+    // 1. Look for the exact model row inside the picker list (below search box/tabs)
+    var nodes = queryAllDeep('button, [role="option"], [role="button"], li, div, span').filter(isDisplayedInDom);
+    var bestRow = null;
+    var bestArea = Infinity;
+    for (var i = 0; i < nodes.length; i++) {
+      var el = nodes[i];
+      var tag = (el.tagName || '').toLowerCase();
+      if (tag === 'input' || tag === 'textarea') continue;
+      var txt = normText(el).toLowerCase();
+      if (!txt || txt.length > 90) continue;
+      if (txt === desiredLower || txt.indexOf(desiredLower) !== -1) {
+        var r = el.getBoundingClientRect();
+        // Skip bottom composer pill behind modal
+        if (r.top < 200 || r.height > 96 || r.width < 60) continue;
+        var area = r.width * r.height;
+        if (area < bestArea) {
+          bestArea = area;
+          bestRow = el;
+        }
+      }
+    }
+
+    if (bestRow) {
+      try {
+        bestRow.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+      } catch (e) {}
+      var clickTarget = findClickableAncestor(bestRow, 96);
+      var res = simulateSingleClick(clickTarget, bestRow, 0.35, 0.5);
+      return JSON.stringify({
+        ok: res.clicked,
+        clickedModelRow: true,
+        x: res.x,
+        y: res.y,
+        vw: res.vw,
+        vh: res.vh,
+        matched: normText(bestRow).slice(0, 60)
+      });
+    }
+
+    // 2. If scrolled further down, type model name into "Search models" input to filter it right to the top!
+    var searchInputs = queryAllDeep('input[placeholder*="Search models" i], input[aria-label*="Search models" i]').filter(isInViewport);
+    if (searchInputs.length > 0) {
+      var inp = searchInputs[0];
+      if ((inp.value || '').toLowerCase() !== desiredLower) {
+        simulateSingleClick(inp);
+        setNativeInputValue(inp, desired);
+        return JSON.stringify({
+          ok: false,
+          typedSearch: true,
+          reason: 'Typed ' + desired + ' into Search models box'
+        });
+      }
+    }
+
+    return JSON.stringify({ ok: false, reason: 'Model ' + desired + ' not visible in Arena picker yet' });
+  }
+
+  function arenaEnsureCodeModality() {
+    if (isArenaCodeModalityActive() && !isArenaModalityMenuOpen()) {
+      return JSON.stringify({ ok: true, alreadySelected: true });
+    }
+
+    // 1. If modality menu is already open, click "Code — Generate websites and apps"
+    if (isArenaModalityMenuOpen()) {
+      var nodes = queryAllDeep('button, [role="menuitem"], [role="option"], [role="button"], li, div, span').filter(isInViewport);
+      var best = null;
+      var bestArea = Infinity;
+      for (var i = 0; i < nodes.length; i++) {
+        var el = nodes[i];
+        var t = normText(el).toLowerCase();
+        if (t === 'code' || (t.indexOf('code') === 0 && t.indexOf('generate websites and apps') !== -1) || t.indexOf('generate websites and apps') !== -1) {
+          var r = el.getBoundingClientRect();
+          if (r.height >= 20 && r.height <= 96 && r.width >= 80) {
+            var area = r.width * r.height;
+            if (area < bestArea) {
+              bestArea = area;
+              best = el;
+            }
+          }
+        }
+      }
+      if (best) {
+        var target = findClickableAncestor(best, 96);
+        var cr = simulateSingleClick(target, best, 0.35, 0.5);
+        return JSON.stringify({ ok: cr.clicked, clickedCodeOption: true, x: cr.x, y: cr.y, vw: cr.vw, vh: cr.vh });
+      }
+    }
+
+    // 2. Otherwise click the modality pill (T v / </> v) in the bottom composer bar to open the menu
+    var modPill = findArenaModalityPill();
+    if (modPill) {
+      var mr = simulateSingleClick(modPill);
+      return JSON.stringify({ ok: mr.clicked, openedModalityMenu: true, x: mr.x, y: mr.y, vw: mr.vw, vh: mr.vh });
+    }
+
+    return JSON.stringify({ ok: false, reason: 'Arena modality button not found' });
+  }
+
+  function arenaPastePrompt(combinedText) {
+    var box = findArenaPromptInput();
+    if (!box) {
+      return JSON.stringify({ ok: false, reason: 'Arena prompt text box not found' });
+    }
+    var pt = getPointCoords(box, 0.4, 0.4);
+    simulateSingleClick(box, box, 0.4, 0.4);
+    var text = combinedText || '';
+    var ok = setNativeInputValue(box, text);
+    var cur = ((box.value !== undefined ? box.value : (box.innerText || box.textContent || '')) || '').trim();
+    return JSON.stringify({
+      ok: ok && cur.length >= Math.min(10, text.trim().length),
+      textLength: cur.length,
+      x: pt.x,
+      y: pt.y,
+      vw: pt.vw,
+      vh: pt.vh
+    });
+  }
+
+  function arenaClickSendButton() {
+    var inputEl = findArenaPromptInput();
+    var composer = findArenaComposerContainer(inputEl);
+    var buttons = queryAllDeep('button, [role="button"]', composer).filter(isInViewport);
+    if (buttons.length === 0) {
+      buttons = queryAllDeep('button, [role="button"]').filter(isInViewport);
+    }
+
+    var best = null;
+    var bestScore = 0;
+    for (var i = 0; i < buttons.length; i++) {
+      var btn = buttons[i];
+      var r = btn.getBoundingClientRect();
+      if (r.top < window.innerHeight * 0.45 || r.right < window.innerWidth * 0.65) continue;
+      if (r.width < 22 || r.width > 80 || r.height < 22 || r.height > 80) continue;
+
+      var aria = (btn.getAttribute('aria-label') || '').toLowerCase();
+      var typeAttr = (btn.getAttribute('type') || '').toLowerCase();
+      var txt = normText(btn).toLowerCase();
+      var html = (btn.innerHTML || '').toLowerCase();
+
+      if (txt.indexOf('claude') !== -1 || txt.indexOf('gemini') !== -1 || txt === 'chat' || txt === '+' || aria.indexOf('stop') !== -1) {
+        continue;
+      }
+
+      var score = 0;
+      if (typeAttr === 'submit') score += 160;
+      if (aria.indexOf('send') !== -1 || aria.indexOf('submit') !== -1) score += 180;
+      if (txt === 'send' || html.indexOf('arrow-up') !== -1 || html.indexOf('send') !== -1) score += 100;
+      if (txt.length === 0 && html.indexOf('<svg') !== -1 && r.right >= window.innerWidth - 75) score += 90;
+
+      if (score > bestScore) {
+        bestScore = score;
+        best = btn;
+      }
+    }
+
+    if (!best) {
+      return JSON.stringify({ ok: false, disabled: false, reason: 'Arena Send button not found' });
+    }
+    if (isButtonDisabled(best)) {
+      return JSON.stringify({ ok: false, disabled: true, reason: 'Arena Send button is disabled' });
+    }
+    var res = simulateSingleClick(best);
+    return JSON.stringify({ ok: res.clicked, disabled: false, x: res.x, y: res.y, vw: res.vw, vh: res.vh });
+  }
+
   window.__FlowraTtsBot = {
     __version: BOT_VERSION,
     // Claude
     inspectClaudeState: inspectClaudeState,
+    claudeInspectComposer: claudeInspectComposer,
+    claudeTriggerFileUpload: claudeTriggerFileUpload,
+    claudeClickUploadFileMenuItem: claudeClickUploadFileMenuItem,
+    claudeTypePrompt: claudeTypePrompt,
+    claudeClickSendButton: claudeClickSendButton,
     // AI Studio
     inspectAiStudioScreen: inspectAiStudioScreen,
     aiStudioClickRunSettings: aiStudioClickRunSettings,
@@ -2476,6 +3365,15 @@
     geminiClickLatestOpenCard: geminiClickLatestOpenCard,
     geminiExtractOpenedFileContent: geminiExtractOpenedFileContent,
     geminiExtractInlineResponseCode: geminiExtractInlineResponseCode,
-    geminiClickViewerCopyOrExport: geminiClickViewerCopyOrExport
+    geminiClickViewerCopyOrExport: geminiClickViewerCopyOrExport,
+    // Arena.ai
+    arenaInspectState: arenaInspectState,
+    arenaStartNewChat: arenaStartNewChat,
+    arenaOpenModelPicker: arenaOpenModelPicker,
+    arenaSelectCodeTabInPicker: arenaSelectCodeTabInPicker,
+    arenaSelectModelInPicker: arenaSelectModelInPicker,
+    arenaEnsureCodeModality: arenaEnsureCodeModality,
+    arenaPastePrompt: arenaPastePrompt,
+    arenaClickSendButton: arenaClickSendButton
   };
 })();

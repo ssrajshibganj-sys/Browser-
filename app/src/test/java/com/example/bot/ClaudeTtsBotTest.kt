@@ -30,7 +30,7 @@ class ClaudeTtsBotTest {
     val composeRule = createAndroidComposeRule<MainActivity>()
 
     @Test
-    fun `verify Claude, AI Studio, and Gemini URL detection, auto-upload hook, and tab pairing`() {
+    fun `verify Claude, AI Studio, Gemini, and Arena URL detection, auto-upload hook, and tab pairing`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val bot = ClaudeTtsBotManager.getInstance(context)
         val webViewManager = WebViewManager.getInstance(context)
@@ -41,6 +41,9 @@ class ClaudeTtsBotTest {
         assertFalse(bot.isAiStudioUrl("https://gemini.google.com/app"))
         assertTrue(bot.isGeminiUrl("https://gemini.google.com/app/abc"))
         assertFalse(bot.isGeminiUrl("https://claude.ai/new"))
+        assertTrue(bot.isArenaUrl("https://arena.ai/c/019dc9b2"))
+        assertTrue(bot.isArenaUrl("https://lmarena.ai/"))
+        assertFalse(bot.isArenaUrl("https://gemini.google.com/app"))
 
         val cleaned = bot.sanitizeScriptText("\u200bHello world\r\nLine 2  ")
         assertEquals("Hello world\nLine 2", cleaned)
@@ -59,31 +62,56 @@ class ClaudeTtsBotTest {
         val claudeTabId = bot.openOrFocusClaudeTab(webViewManager)
         val aiStudioTabId = bot.openOrFocusAiStudioTab(webViewManager)
         val geminiTabId = bot.openOrFocusGeminiTab(webViewManager)
+        val arenaTabId = bot.openOrFocusArenaTab(webViewManager)
         assertNotNull(claudeTabId)
         assertNotNull(aiStudioTabId)
         assertNotNull(geminiTabId)
+        assertNotNull(arenaTabId)
         assertEquals(claudeTabId, bot.state.value.claudeTabId)
         assertEquals(aiStudioTabId, bot.state.value.aiStudioTabId)
         assertEquals(geminiTabId, bot.state.value.geminiTabId)
+        assertEquals(arenaTabId, bot.state.value.arenaTabId)
         assertEquals("Gemini 3.8 Flash TTS", bot.state.value.targetModelName)
         assertEquals("gemini-3.8-flash-tts", bot.state.value.targetModelId)
         assertEquals("Algenib", bot.state.value.targetVoiceName)
         assertEquals("Friendly", bot.state.value.targetStyleName)
         assertEquals("Srt file", bot.state.value.geminiChatName)
         assertEquals("Do same as before", bot.state.value.geminiPromptText)
+        assertEquals("claude-sonnet-5.6", bot.state.value.arenaTargetModel)
+        assertEquals("Code", bot.state.value.arenaTargetModality)
+
+        val testPdfUri = Uri.parse("content://com.android.providers.downloads.documents/document/42")
+        bot.setSelectedPdf(testPdfUri, "story_chapter_1.pdf", 204800L)
+        bot.updateClaudePromptScript("Write a 600-word Bangla script based on this PDF.")
+        bot.updateArenaMainPrompt("Build an interactive animated storyboard website using the SRT timings above.")
+        bot.updateArenaAutoSend(false)
+        assertTrue(bot.state.value.hasSelectedPdf)
+        assertEquals("story_chapter_1.pdf", bot.state.value.selectedPdfName)
+        assertEquals("Write a 600-word Bangla script based on this PDF.", bot.state.value.claudePromptScript)
+        assertEquals("Build an interactive animated storyboard website using the SRT timings above.", bot.state.value.arenaMainPrompt)
+        assertFalse(bot.state.value.arenaAutoSend)
+        bot.updateArenaAutoSend(true)
+        assertTrue(bot.state.value.arenaAutoSend)
+        bot.clearSelectedPdf()
+        assertFalse(bot.state.value.hasSelectedPdf)
 
         bot.resetBot()
         webViewManager.closeAllTabsAndResetToStartPage()
     }
 
     @Test
-    fun `verify bot toolbar button opens 3-tab automation sheet with Gemini JSON section`() {
+    fun `verify bot toolbar button opens 4-tab automation sheet with PDF Folder, Main Prompt, and Gemini JSON sections`() {
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("claude_tts_bot_toolbar_button").assertIsDisplayed().performClick()
         composeRule.waitForIdle()
 
         composeRule.onNodeWithTag("claude_tts_bot_sheet").assertIsDisplayed()
-        composeRule.onNodeWithText("Claude -> AI Studio -> Gemini Bot").assertIsDisplayed()
+        composeRule.onNodeWithText("Claude -> AI Studio -> Gemini -> Arena").assertIsDisplayed()
+        composeRule.onNodeWithTag("pdf_folder_section").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("claude_script_prompt_input").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("bot_start_pdf_automation_button").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("arena_main_prompt_section").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("arena_main_prompt_input").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("bot_copy_and_run_now_button").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("bot_auto_watch_button").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("gemini_json_output_section").performScrollTo().assertIsDisplayed()

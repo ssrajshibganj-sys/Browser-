@@ -27,14 +27,18 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DragIndicator
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.OpenInNew
+import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.SmartToy
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -46,6 +50,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -73,6 +78,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.bot.BotStep
 import com.example.bot.ClaudeTtsBotState
+import com.example.bot.TOTAL_BOT_STEPS
 import com.example.ui.theme.ChromeEmeraldShield
 import com.example.ui.theme.ChromeErrorRed
 import com.example.ui.theme.JetBrainsMonoFont
@@ -86,15 +92,18 @@ private data class PipelineStepDisplay(
 )
 
 private val FULL_PIPELINE_STEPS = listOf(
-    PipelineStepDisplay(1, 1, "1. Copy script from Claude", "Reads latest finished script from claude.ai"),
-    PipelineStepDisplay(2, 5, "2. AI Studio -> Gemini 3.8 Flash TTS", "Playground -> Run settings -> Audio -> gemini-3.8-flash-tts"),
-    PipelineStepDisplay(6, 6, "3. Create new dialog", "Opens Speech Dialog editor"),
-    PipelineStepDisplay(7, 8, "4. Voice: Algenib · Style: Friendly", "Changes Speaker 1 from Fola to Algenib & sets Friendly style"),
-    PipelineStepDisplay(9, 10, "5. Paste script & Run", "Pastes script into speech box & taps Run"),
-    PipelineStepDisplay(11, 12, "6. Auto-Pause & Download WAV", "Silences auto-play audio & downloads finished voice file"),
-    PipelineStepDisplay(13, 14, "7. Gemini -> Pinned 'Srt file' chat", "Switches to gemini.google.com & opens 'Srt file'"),
-    PipelineStepDisplay(15, 16, "8. Upload WAV & 'Do same as before'", "Auto-uploads audio, sends prompt & waits for JSON"),
-    PipelineStepDisplay(17, 17, "9. Open & Copy full JSON", "Opens WORD_TIMING JSON & saves it in Bot section below")
+    PipelineStepDisplay(1, 2, "1. PDF Folder + Claude Script -> Send", "Auto-uploads PDF, pastes prompt & taps Send arrow in Claude"),
+    PipelineStepDisplay(3, 3, "2. Copy script from Claude", "Waits for Claude reply & copies generated script"),
+    PipelineStepDisplay(4, 7, "3. AI Studio -> Gemini 3.8 Flash TTS", "Playground -> Run settings -> Audio -> gemini-3.8-flash-tts"),
+    PipelineStepDisplay(8, 8, "4. Create new dialog", "Opens Speech Dialog editor"),
+    PipelineStepDisplay(9, 10, "5. Voice: Algenib · Style: Friendly", "Changes Speaker 1 from Fola to Algenib & sets Friendly style"),
+    PipelineStepDisplay(11, 12, "6. Paste script & Run", "Pastes script into speech box & taps Run"),
+    PipelineStepDisplay(13, 14, "7. Auto-Pause & Download WAV", "Silences auto-play audio & downloads finished voice file"),
+    PipelineStepDisplay(15, 16, "8. Gemini -> Pinned 'Srt file' chat", "Switches to gemini.google.com & opens 'Srt file'"),
+    PipelineStepDisplay(17, 18, "9. Upload WAV & 'Do same as before'", "Auto-uploads audio, sends prompt & waits for SRT/JSON"),
+    PipelineStepDisplay(19, 19, "10. Open & Copy full SRT/JSON", "Opens WORD_TIMING/SRT & saves it in Bot section below"),
+    PipelineStepDisplay(20, 22, "11. Arena.ai -> New Chat + claude-sonnet-5.6", "Opens fresh New Chat & selects </> Code + claude-sonnet-5.6"),
+    PipelineStepDisplay(23, 24, "12. Paste SRT/JSON + Main Prompt", "Pastes copied SRT/JSON followed by your Main Prompt in Arena.ai")
 )
 
 private const val BOT_HUD_PREFS = "flowra_bot_hud_prefs"
@@ -153,12 +162,12 @@ fun ClaudeTtsBotFloatingHud(
             }
         }
 
-        val currentStepNum = state.currentStep.stepNumber.coerceIn(1, 17)
+        val currentStepNum = state.currentStep.stepNumber.coerceIn(1, TOTAL_BOT_STEPS)
         val completedSteps = (currentStepNum - 1).coerceAtLeast(0)
-        val compactCounterLabel = if (state.isWatchingClaude) {
-            "Watch · V${state.videoNumber}"
+        val compactCounterLabel = if (state.isWatchingClaude && state.currentStep == BotStep.WATCHING_CLAUDE) {
+            "Done $completedSteps · #$currentStepNum/$TOTAL_BOT_STEPS"
         } else {
-            "Done $completedSteps · #$currentStepNum/17"
+            "Done $completedSteps · #$currentStepNum/$TOTAL_BOT_STEPS"
         }
 
         Surface(
@@ -269,9 +278,17 @@ fun ClaudeTtsBotFloatingHud(
 @Composable
 fun ClaudeTtsBotSheet(
     state: ClaudeTtsBotState,
+    onPickPdf: () -> Unit,
+    onClearPdf: () -> Unit,
+    onClaudePromptScriptChange: (String) -> Unit,
+    onStartPdfAutomation: () -> Unit,
     onOpenClaudeTab: () -> Unit,
     onOpenAiStudioTab: () -> Unit,
     onOpenGeminiTab: () -> Unit,
+    onOpenArenaTab: () -> Unit,
+    onArenaMainPromptChange: (String) -> Unit,
+    onArenaAutoSendChange: (Boolean) -> Unit,
+    onRunArenaWithLastOutput: () -> Unit,
     onStartAutoWatch: () -> Unit,
     onCopyAndRunNow: () -> Unit,
     onRunWithCustomScript: (String) -> Unit,
@@ -323,13 +340,13 @@ fun ClaudeTtsBotSheet(
                     Spacer(modifier = Modifier.width(12.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Claude -> AI Studio -> Gemini Bot",
+                            text = "Claude -> AI Studio -> Gemini -> Arena",
                             style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "Video ${state.videoNumber} · ${state.targetVoiceName} · ${state.targetStyleName} · v4",
+                            text = "Video ${state.videoNumber} · ${state.targetVoiceName} · ${state.arenaTargetModel} · v6",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -410,45 +427,368 @@ fun ClaudeTtsBotSheet(
                         }
                     }
 
-                    // 2. Paired Browser Tabs Row (Claude + AI Studio + Gemini)
+                    // 1.5. PDF Folder + Claude Script Automation Section (top-priority hands-free launcher)
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = if (state.hasSelectedPdf) {
+                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerLow
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(
+                                width = 1.dp,
+                                color = if (state.hasSelectedPdf) {
+                                    ChromeEmeraldShield.copy(alpha = 0.65f)
+                                } else {
+                                    MaterialTheme.colorScheme.outlineVariant
+                                },
+                                shape = RoundedCornerShape(16.dp)
+                            )
+                            .testTag("pdf_folder_section")
+                    ) {
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.padding(14.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(
+                                        imageVector = Icons.Default.FolderOpen,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = "PDF Folder",
+                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+                                    )
+                                }
+                                Text(
+                                    text = if (state.hasSelectedPdf) "PDF Ready" else "Upload PDF",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = if (state.hasSelectedPdf) ChromeEmeraldShield else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+
+                            if (state.hasSelectedPdf) {
+                                val sizeLabel = remember(state.selectedPdfSizeBytes) {
+                                    val bytes = state.selectedPdfSizeBytes
+                                    when {
+                                        bytes >= 1024L * 1024L -> String.format("%.2f MB", bytes / (1024.0 * 1024.0))
+                                        bytes >= 1024L -> "${bytes / 1024L} KB"
+                                        bytes > 0L -> "$bytes B"
+                                        else -> "PDF Document"
+                                    }
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = MaterialTheme.colorScheme.surface,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .border(
+                                            width = 1.dp,
+                                            color = ChromeEmeraldShield.copy(alpha = 0.45f),
+                                            shape = RoundedCornerShape(12.dp)
+                                        )
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.PictureAsPdf,
+                                            contentDescription = null,
+                                            tint = ChromeErrorRed,
+                                            modifier = Modifier.size(22.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(10.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = state.selectedPdfName.ifBlank { "document.pdf" },
+                                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = sizeLabel,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        Text(
+                                            text = "Change",
+                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                            color = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier
+                                                .clickable(enabled = !state.isBusy, onClick = onPickPdf)
+                                                .padding(horizontal = 6.dp, vertical = 4.dp)
+                                        )
+                                        IconButton(
+                                            onClick = onClearPdf,
+                                            enabled = !state.isBusy,
+                                            modifier = Modifier.size(28.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Close,
+                                                contentDescription = "Remove PDF",
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            } else {
+                                OutlinedButton(
+                                    onClick = onPickPdf,
+                                    enabled = !state.isBusy,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(46.dp)
+                                        .testTag("bot_upload_pdf_button")
+                                ) {
+                                    Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text("Upload PDF to Folder", fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+
+                            // Directly below PDF upload: "Claude Script" custom prompt text box
+                            Text(
+                                text = "Claude Script",
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold)
+                            )
+                            OutlinedTextField(
+                                value = state.claudePromptScript,
+                                onValueChange = onClaudePromptScriptChange,
+                                enabled = !state.isBusy,
+                                placeholder = {
+                                    Text("Paste your prompt/instructions to send with the PDF into Claude...")
+                                },
+                                minLines = 3,
+                                maxLines = 5,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("claude_script_prompt_input")
+                            )
+
+                            // Activates once a PDF is uploaded
+                            if (!state.isBusy) {
+                                Button(
+                                    onClick = {
+                                        onStartPdfAutomation()
+                                        onDismiss()
+                                    },
+                                    enabled = state.hasSelectedPdf,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(48.dp)
+                                        .testTag("bot_start_pdf_automation_button")
+                                ) {
+                                    Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = if (state.hasSelectedPdf) {
+                                            "Start Full PDF Automation"
+                                        } else {
+                                            "Upload PDF First to Activate Automation"
+                                        },
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // 1.75. Arena.ai Main Prompt Section (pasted right after SRT/JSON in New Chat)
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = if (state.arenaMainPrompt.isNotBlank()) {
+                            MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.22f)
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerLow
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(
+                                width = 1.dp,
+                                color = if (state.arenaMainPrompt.isNotBlank()) {
+                                    ChromeEmeraldShield.copy(alpha = 0.55f)
+                                } else {
+                                    MaterialTheme.colorScheme.outlineVariant
+                                },
+                                shape = RoundedCornerShape(16.dp)
+                            )
+                            .testTag("arena_main_prompt_section")
+                    ) {
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.padding(14.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(
+                                        imageVector = Icons.Default.Code,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Column {
+                                        Text(
+                                            text = "Main Prompt",
+                                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+                                        )
+                                        Text(
+                                            text = "Arena.ai · ${state.arenaTargetModel} · ${state.arenaTargetModality} (</>)",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = if (state.arenaMainPrompt.isNotBlank()) "Saved" else "Optional",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = if (state.arenaMainPrompt.isNotBlank()) {
+                                        ChromeEmeraldShield
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
+                                )
+                            }
+
+                            OutlinedTextField(
+                                value = state.arenaMainPrompt,
+                                onValueChange = onArenaMainPromptChange,
+                                enabled = !state.isBusy,
+                                placeholder = {
+                                    Text("Paste your Main Prompt here (auto-pasted right after SRT/JSON in Arena.ai New Chat)...")
+                                },
+                                minLines = 3,
+                                maxLines = 6,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("arena_main_prompt_input")
+                            )
+
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Auto-send in Arena.ai",
+                                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium)
+                                    )
+                                    Text(
+                                        text = "Automatically tap Send after pasting SRT/JSON + Main Prompt",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Switch(
+                                    checked = state.arenaAutoSend,
+                                    onCheckedChange = onArenaAutoSendChange,
+                                    enabled = !state.isBusy,
+                                    modifier = Modifier.testTag("arena_auto_send_switch")
+                                )
+                            }
+
+                            if (state.geminiOutputText.isNotBlank()) {
+                                OutlinedButton(
+                                    onClick = {
+                                        onRunArenaWithLastOutput()
+                                        onDismiss()
+                                    },
+                                    enabled = !state.isBusy,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(44.dp)
+                                        .testTag("bot_send_to_arena_button")
+                                ) {
+                                    Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Send Last SRT/JSON + Main Prompt to Arena", fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                        }
+                    }
+
+                    // 2. Paired Browser Tabs (Claude + AI Studio + Gemini + Arena.ai)
                     Text(
-                        text = "Connected Browser Tabs (3)",
+                        text = "Connected Browser Tabs (4)",
                         style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
                     )
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        TabLinkCard(
-                            title = "Claude",
-                            subtitle = if (state.claudeTabId != null) "#${state.claudeTabId}" else "Open",
-                            isReady = state.claudeTabId != null,
-                            onClick = {
-                                onOpenClaudeTab()
-                                onDismiss()
-                            },
-                            modifier = Modifier.weight(1f)
-                        )
-                        TabLinkCard(
-                            title = "AI Studio",
-                            subtitle = if (state.aiStudioTabId != null) "#${state.aiStudioTabId}" else "Auto",
-                            isReady = state.aiStudioTabId != null,
-                            onClick = {
-                                onOpenAiStudioTab()
-                                onDismiss()
-                            },
-                            modifier = Modifier.weight(1f)
-                        )
-                        TabLinkCard(
-                            title = "Gemini",
-                            subtitle = if (state.geminiTabId != null) "#${state.geminiTabId}" else "Auto",
-                            isReady = state.geminiTabId != null,
-                            onClick = {
-                                onOpenGeminiTab()
-                                onDismiss()
-                            },
-                            modifier = Modifier.weight(1f)
-                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            TabLinkCard(
+                                title = "Claude",
+                                subtitle = if (state.claudeTabId != null) "#${state.claudeTabId}" else "Open",
+                                isReady = state.claudeTabId != null,
+                                onClick = {
+                                    onOpenClaudeTab()
+                                    onDismiss()
+                                },
+                                modifier = Modifier.weight(1f)
+                            )
+                            TabLinkCard(
+                                title = "AI Studio",
+                                subtitle = if (state.aiStudioTabId != null) "#${state.aiStudioTabId}" else "Auto",
+                                isReady = state.aiStudioTabId != null,
+                                onClick = {
+                                    onOpenAiStudioTab()
+                                    onDismiss()
+                                },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            TabLinkCard(
+                                title = "Gemini",
+                                subtitle = if (state.geminiTabId != null) "#${state.geminiTabId}" else "Auto",
+                                isReady = state.geminiTabId != null,
+                                onClick = {
+                                    onOpenGeminiTab()
+                                    onDismiss()
+                                },
+                                modifier = Modifier.weight(1f)
+                            )
+                            TabLinkCard(
+                                title = "Arena.ai",
+                                subtitle = if (state.arenaTabId != null) "#${state.arenaTabId}" else "Auto",
+                                isReady = state.arenaTabId != null,
+                                onClick = {
+                                    onOpenArenaTab()
+                                    onDismiss()
+                                },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
                     }
 
                     // 3. Primary Controls

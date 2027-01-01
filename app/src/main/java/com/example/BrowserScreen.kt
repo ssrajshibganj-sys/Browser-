@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.provider.OpenableColumns
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.Toast
@@ -132,6 +133,45 @@ fun BrowserScreen(
     ) { uri ->
         if (uri != null) {
             browserViewModel.extractExternalZipUri(context, uri)
+        }
+    }
+
+    val botPdfPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            try {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (_: Exception) {
+            }
+            var displayName = "document.pdf"
+            var sizeBytes = 0L
+            try {
+                context.contentResolver.query(
+                    uri,
+                    arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                    null,
+                    null,
+                    null
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                        if (nameIdx >= 0) {
+                            displayName = cursor.getString(nameIdx)?.takeIf { it.isNotBlank() } ?: displayName
+                        }
+                        if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                            sizeBytes = cursor.getLong(sizeIdx)
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+            botManager.setSelectedPdf(uri, displayName, sizeBytes)
+            Toast.makeText(context, "PDF loaded: $displayName", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -605,9 +645,17 @@ fun BrowserScreen(
     if (showBotSheet) {
         ClaudeTtsBotSheet(
             state = botState,
+            onPickPdf = { botPdfPickerLauncher.launch(arrayOf("application/pdf")) },
+            onClearPdf = { botManager.clearSelectedPdf() },
+            onClaudePromptScriptChange = { botManager.updateClaudePromptScript(it) },
+            onStartPdfAutomation = { botManager.startPdfFullAutomation(webViewManager) },
             onOpenClaudeTab = { botManager.openOrFocusClaudeTab(webViewManager) },
             onOpenAiStudioTab = { botManager.openOrFocusAiStudioTab(webViewManager) },
             onOpenGeminiTab = { botManager.openOrFocusGeminiTab(webViewManager) },
+            onOpenArenaTab = { botManager.openOrFocusArenaTab(webViewManager) },
+            onArenaMainPromptChange = { botManager.updateArenaMainPrompt(it) },
+            onArenaAutoSendChange = { botManager.updateArenaAutoSend(it) },
+            onRunArenaWithLastOutput = { botManager.runArenaStageWithLastOutput(webViewManager) },
             onStartAutoWatch = { botManager.startAutoWatchClaudeAndRun(webViewManager) },
             onCopyAndRunNow = { botManager.copyFromClaudeAndRunNow(webViewManager) },
             onRunWithCustomScript = { script ->
