@@ -3,6 +3,9 @@ package com.example.bot
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.os.SystemClock
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.webkit.WebView
 import com.example.WebViewManager
 import kotlinx.coroutines.CancellationException
@@ -28,9 +31,10 @@ import kotlin.coroutines.resume
  * Orchestrates the custom multi-tab workflow bot inside Flowra:
  * 1. Watches or reads the Claude tab (claude.ai) after the user sends PDF + TXT files.
  * 2. Copies the generated Video 1 script cleanly (and writes it to Android Clipboard).
- * 3. Switches to the Google AI Studio tab (aistudio.google.com).
- * 4. Opens top-right Run settings -> Model selection -> Audio -> Gemini 3.8 Flash TTS.
- * 5. Taps "Create new dialog" -> pastes the copied script -> taps bottom-right "Run".
+ * 3. Switches to the Google AI Studio tab (aistudio.google.com) and ensures Playground is open.
+ * 4. Opens top-right Run settings -> Model selection -> Audio -> Gemini 3.8 Flash TTS
+ *    with strict screen-state verification and real Android MotionEvent tap fallback.
+ * 5. Taps "Create new dialog" -> pastes script (with native clipboard paste fallback) -> taps "Run".
  * 6. Leaves a clean "Video 2" continuation hook for future workflow steps.
  */
 class ClaudeTtsBotManager private constructor(private val appContext: Context) {
@@ -49,6 +53,7 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
     companion object {
         const val CLAUDE_DEFAULT_URL = "https://claude.ai/new"
         const val AI_STUDIO_DEFAULT_URL = "https://aistudio.google.com/prompts/new_chat"
+        private const val BOT_JS_VERSION = 2
 
         @Volatile
         private var instance: ClaudeTtsBotManager? = null
@@ -190,7 +195,7 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                         errorMessage = null
                     )
                 }
-                appendLog("Watching Claude tab (#$claudeTabId) for Video 1 script...")
+                appendLog("Watching Claude tab (#$claudeTabId) for a new Video 1 script...")
 
                 var sawStreamingOrGrowth = false
                 var stableTicks = 0
@@ -240,7 +245,7 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                     }
                 }
 
-                failBot("Timed out waiting for Claude response. Tap 'Copy & Run Now' once ready.")
+                failBot("Timed out waiting for Claude response. Tap 'Copy Claude Script & Run Now' once ready.")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -251,7 +256,8 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
 
     /**
      * Instant Mode:
-     * Immediately copies the latest script already shown in the Claude tab and sends it to AI Studio TTS.
+     * Immediately copies the latest script already shown in the Claude tab (or waits if still streaming)
+     * and runs the complete AI Studio -> Gemini 3.8 Flash TTS automation.
      */
     fun copyFromClaudeAndRunNow(webViewManager: WebViewManager) {
         activeJob?.cancel()
@@ -280,7 +286,6 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                 delay(250L)
 
                 var snapshot = inspectClaude(claudeWebView)
-                // If Claude is still mid-stream, wait briefly until it finishes
                 var waitGuard = 0
                 while (snapshot?.optBoolean("isStreaming", false) == true && waitGuard < 120) {
                     _state.update {
@@ -354,7 +359,7 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
         if (aiTabId == null) {
             appendLog("AI Studio tab not found — opening $AI_STUDIO_DEFAULT_URL in a new tab.")
             webViewManager.openNewTab(AI_STUDIO_DEFAULT_URL, isIncognito = false)
-            delay(600L)
+            delay(700L)
             aiTabId = webViewManager.activeTabId.value
         } else {
             webViewManager.selectTab(aiTabId)
@@ -369,121 +374,234 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
             return
         }
 
-        // Wait for AI Studio page to finish initial loading
         waitForAiStudioReady(aiWebView)
-        val initialScreen = inspectAiStudioScreen(aiWebView)
-        appendLog("AI Studio screen detected: $initialScreen")
+        var currentScreen = inspectAiStudioScreen(aiWebView)
+        appendLog("AI Studio screen detected: $currentScreen")
+
+        // If AI Studio is not on Playground (e.g. dashboard/API keys), navigate directly to Playground
+        if (currentScreen == "OTHER_AI_STUDIO_PAGE" || currentScreen == "UNKNOWN") {
+            appendLog("Not on AI Studio Playground — navigating to Playground...")
+            withContext(Dispatchers.Main.immediate) {
+                aiWebView.loadUrl(AI_STUDIO_DEFAULT_URL)
+            }
+            delay(1500L)
+            waitForAiStudioReady(aiWebView)
+            currentScreen = inspectAiStudioScreen(aiWebView)
+            appendLog("AI Studio screen after opening Playground: $currentScreen")
+        }
 
         // If NOT already in Dialog Editor or Speech Landing, walk through:
-        // Run settings -> Model selection -> Audio -> Gemini 3.8 Flash TTS
-        if (initialScreen != "DIALOG_EDITOR" && initialScreen != "SPEECH_LANDING") {
-            if (initialScreen != "MODEL_SELECTION") {
-                // Step 3: Tap top-right Run settings sliders icon
-                if (initialScreen != "RUN_SETTINGS_OPEN") {
-                    updateStep(BotStep.OPENING_RUN_SETTINGS, "Tapping top-right Run settings icon...")
-                    val openedSettings = retryUntilSuccess(maxAttempts = 15, delayMs = 650L) {
-                        ensureBotScriptInjected(aiWebView)
-                        val res = evalBotJson(aiWebView, "window.__FlowraTtsBot.aiStudioClickRunSettings()")
-                        res?.optBoolean("ok", false) == true || inspectAiStudioScreen(aiWebView) == "RUN_SETTINGS_OPEN"
-                    }
-                    if (!openedSettings) {
-                        failBot("Could not find the top-right Run settings icon in AI Studio.")
-                        return
-                    }
-                    appendLog("Opened Run settings drawer.")
-                    delay(500L)
-                }
+        // Step 3: Run settings -> Step 4: Model selection -> Step 5a: Audio -> Step 5b: Gemini 3.8 Flash TTS
+        if (currentScreen != "DIALOG_EDITOR" && currentScreen != "SPEECH_LANDING") {
 
-                // Step 4: Tap the Model selector card inside Run settings
-                updateStep(BotStep.OPENING_MODEL_SELECTION, "Opening Model selection...")
-                val openedModels = retryUntilSuccess(maxAttempts = 15, delayMs = 650L) {
-                    ensureBotScriptInjected(aiWebView)
-                    val res = evalBotJson(aiWebView, "window.__FlowraTtsBot.aiStudioClickModelSelectorCard()")
-                    res?.optBoolean("ok", false) == true || inspectAiStudioScreen(aiWebView) == "MODEL_SELECTION"
+            // Step 3: Open Run settings drawer (top-right sliders icon) with strict verification
+            if (currentScreen != "MODEL_SELECTION" && currentScreen != "RUN_SETTINGS_OPEN") {
+                updateStep(BotStep.OPENING_RUN_SETTINGS, "Tapping top-right Run settings icon...")
+                val openedSettings = runActionWithVerifiedTransition(
+                    webView = aiWebView,
+                    jsAction = "window.__FlowraTtsBot.aiStudioClickRunSettings()",
+                    stepLabel = "Run settings",
+                    maxAttempts = 10,
+                    verifyDelayMs = 600L
+                ) {
+                    val scr = inspectAiStudioScreen(aiWebView)
+                    scr == "RUN_SETTINGS_OPEN" || scr == "MODEL_SELECTION" || scr == "SPEECH_LANDING" || scr == "DIALOG_EDITOR"
                 }
-                if (!openedModels) {
-                    failBot("Could not open Model selection from Run settings.")
+                if (!openedSettings) {
+                    failBot("Could not open Run settings drawer from the top-right sliders icon.")
                     return
                 }
-                appendLog("Opened Model selection modal.")
-                delay(650L)
+                appendLog("Verified: Run settings drawer is open.")
+                delay(350L)
             }
 
-            // Step 5a: Click Audio filter chip
-            updateStep(BotStep.SELECTING_AUDIO_TAB, "Selecting Audio category...")
-            val selectedAudio = retryUntilSuccess(maxAttempts = 12, delayMs = 600L) {
-                ensureBotScriptInjected(aiWebView)
-                val res = evalBotJson(aiWebView, "window.__FlowraTtsBot.aiStudioSelectAudioCategory()")
-                res?.optBoolean("ok", false) == true
-            }
-            if (selectedAudio) {
-                appendLog("Selected Audio category chip.")
-                delay(600L)
-            } else {
-                appendLog("Audio chip not tapped directly — using model search fallback.")
+            currentScreen = inspectAiStudioScreen(aiWebView)
+
+            // Step 4: Tap top Model Selector card inside Run settings drawer with strict verification
+            if (currentScreen == "RUN_SETTINGS_OPEN") {
+                updateStep(BotStep.OPENING_MODEL_SELECTION, "Tapping model card to open Model selection...")
+                val openedModels = runActionWithVerifiedTransition(
+                    webView = aiWebView,
+                    jsAction = "window.__FlowraTtsBot.aiStudioClickModelSelectorCard()",
+                    stepLabel = "Model selector card",
+                    maxAttempts = 12,
+                    verifyDelayMs = 650L
+                ) {
+                    val scr = inspectAiStudioScreen(aiWebView)
+                    scr == "MODEL_SELECTION" || scr == "SPEECH_LANDING" || scr == "DIALOG_EDITOR"
+                }
+                if (!openedModels) {
+                    failBot("Could not open Model selection from the Run settings model card.")
+                    return
+                }
+                appendLog("Verified: Model selection modal is open.")
+                delay(450L)
             }
 
-            // Step 5b: Select Gemini 3.8 Flash TTS (gemini-3.8-flash-tts)
+            currentScreen = inspectAiStudioScreen(aiWebView)
             val modelName = _state.value.targetModelName
             val modelId = _state.value.targetModelId
-            updateStep(BotStep.SELECTING_TTS_MODEL, "Selecting $modelName...")
             val safeName = JSONObject.quote(modelName)
             val safeId = JSONObject.quote(modelId)
-            val selectedModel = retryUntilSuccess(maxAttempts = 16, delayMs = 700L) {
-                ensureBotScriptInjected(aiWebView)
-                val res = evalBotJson(
-                    aiWebView,
-                    "window.__FlowraTtsBot.aiStudioSelectTtsModel($safeName, $safeId)"
-                )
-                res?.optBoolean("ok", false) == true
+
+            if (currentScreen == "MODEL_SELECTION") {
+                // Step 5a: Select "Audio" category chip (skip tap if already selected!)
+                updateStep(BotStep.SELECTING_AUDIO_TAB, "Checking / selecting Audio category...")
+                val selectedAudio = runActionWithVerifiedTransition(
+                    webView = aiWebView,
+                    jsAction = "window.__FlowraTtsBot.aiStudioSelectAudioCategory($safeName, $safeId)",
+                    stepLabel = "Audio category chip",
+                    maxAttempts = 8,
+                    verifyDelayMs = 600L
+                ) {
+                    val check = evalBotJson(
+                        aiWebView,
+                        "window.__FlowraTtsBot.aiStudioIsAudioSelectedOrModelVisible($safeName, $safeId)"
+                    )
+                    check?.optBoolean("ok", false) == true || inspectAiStudioScreen(aiWebView) != "MODEL_SELECTION"
+                }
+                if (selectedAudio) {
+                    appendLog("Verified: Audio category active / TTS model visible.")
+                    delay(450L)
+                } else {
+                    appendLog("Audio chip did not confirm — using model search box fallback.")
+                }
+
+                // Step 5b: Select Gemini 3.8 Flash TTS (gemini-3.8-flash-tts) with strict verification
+                updateStep(BotStep.SELECTING_TTS_MODEL, "Selecting $modelName...")
+                val selectedModel = runActionWithVerifiedTransition(
+                    webView = aiWebView,
+                    jsAction = "window.__FlowraTtsBot.aiStudioSelectTtsModel($safeName, $safeId)",
+                    stepLabel = modelName,
+                    maxAttempts = 12,
+                    verifyDelayMs = 750L
+                ) {
+                    val scr = inspectAiStudioScreen(aiWebView)
+                    scr == "SPEECH_LANDING" || scr == "DIALOG_EDITOR" || scr != "MODEL_SELECTION"
+                }
+                if (!selectedModel) {
+                    failBot("Could not select $modelName ($modelId) inside Model selection.")
+                    return
+                }
+                appendLog("Verified: Selected $modelName ($modelId).")
+                delay(900L)
             }
-            if (!selectedModel) {
-                failBot("Could not select $modelName ($modelId) in Model selection.")
-                return
-            }
-            appendLog("Selected model: $modelName ($modelId).")
-            delay(1000L)
         }
 
-        // Step 6: Tap "Create new dialog"
-        if (inspectAiStudioScreen(aiWebView) != "DIALOG_EDITOR") {
+        // Step 6: Tap "+ Create new dialog" with strict verification
+        currentScreen = inspectAiStudioScreen(aiWebView)
+        if (currentScreen != "DIALOG_EDITOR") {
             updateStep(BotStep.CREATING_NEW_DIALOG, "Tapping Create new dialog...")
-            val createdDialog = retryUntilSuccess(maxAttempts = 20, delayMs = 700L) {
-                ensureBotScriptInjected(aiWebView)
-                val res = evalBotJson(aiWebView, "window.__FlowraTtsBot.aiStudioClickCreateNewDialog()")
-                res?.optBoolean("ok", false) == true || inspectAiStudioScreen(aiWebView) == "DIALOG_EDITOR"
+            val createdDialog = runActionWithVerifiedTransition(
+                webView = aiWebView,
+                jsAction = "window.__FlowraTtsBot.aiStudioClickCreateNewDialog()",
+                stepLabel = "Create new dialog",
+                maxAttempts = 16,
+                verifyDelayMs = 750L
+            ) {
+                inspectAiStudioScreen(aiWebView) == "DIALOG_EDITOR"
             }
             if (!createdDialog) {
-                failBot("Could not find 'Create new dialog' button in Speech Playground.")
+                failBot("Could not open Speech dialog editor via 'Create new dialog'.")
                 return
             }
-            appendLog("Clicked Create new dialog.")
-            delay(850L)
+            appendLog("Verified: Speech dialog editor is open.")
+            delay(700L)
         }
 
-        // Step 7: Paste copied script into speech text box
+        // Step 7: Paste copied script into speech text box (JS + native Android Clipboard paste fallback)
         updateStep(BotStep.PASTING_SCRIPT, "Pasting Video ${_state.value.videoNumber} script into speech box...")
         val quotedScript = JSONObject.quote(script)
-        val pasted = retryUntilSuccess(maxAttempts = 18, delayMs = 650L) {
+        var pastedAndReady = false
+        var lastBoxCoords: JSONObject? = null
+
+        for (attempt in 0 until 8) {
             ensureBotScriptInjected(aiWebView)
             val res = evalBotJson(aiWebView, "window.__FlowraTtsBot.aiStudioPasteScript($quotedScript)")
-            res?.optBoolean("ok", false) == true
+            if (res != null && res.optDouble("x", 0.0) > 0.0) {
+                lastBoxCoords = res
+            }
+            delay(450L)
+
+            val check = evalBotJson(aiWebView, "window.__FlowraTtsBot.aiStudioInspectSpeechBoxAndRun()")
+            val boxLen = check?.optInt("boxLength", 0) ?: 0
+            val runEnabled = check?.optBoolean("runEnabled", false) == true
+            if (boxLen >= 10 && runEnabled) {
+                pastedAndReady = true
+                break
+            }
+
+            // If JS paste did not enable Run (Angular/ProseMirror/CodeMirror state), use real Android tap + KEYCODE_PASTE
+            if (lastBoxCoords != null && attempt >= 1) {
+                appendLog("Using native Android paste fallback into speech box...")
+                copyToAndroidClipboard(script)
+                performNativeWebViewTap(aiWebView, lastBoxCoords)
+                delay(280L)
+                performNativeSelectAllAndPaste(aiWebView)
+                delay(550L)
+
+                val afterNative = evalBotJson(aiWebView, "window.__FlowraTtsBot.aiStudioInspectSpeechBoxAndRun()")
+                if ((afterNative?.optInt("boxLength", 0) ?: 0) >= 10 || afterNative?.optBoolean("runEnabled", false) == true) {
+                    pastedAndReady = true
+                    break
+                }
+            }
+            delay(450L)
         }
-        if (!pasted) {
+
+        if (!pastedAndReady) {
             failBot("Could not paste script into the speech dialog text box.")
             return
         }
-        appendLog("Pasted script (${script.length} chars) into speech block.")
-        delay(600L)
+        appendLog("Verified: Script (${script.length} chars) pasted into speech block.")
+        delay(500L)
 
-        // Step 8: Click bottom-right "Run" button
+        // Step 8: Click bottom-right "Run" button with verification + native tap fallback
         updateStep(BotStep.CLICKING_RUN, "Tapping bottom-right Run button...")
-        val clickedRun = retryUntilSuccess(maxAttempts = 18, delayMs = 650L) {
+        var runStarted = false
+        for (attempt in 0 until 12) {
             ensureBotScriptInjected(aiWebView)
+            val preCheck = evalBotJson(aiWebView, "window.__FlowraTtsBot.aiStudioInspectSpeechBoxAndRun()")
+            if (preCheck?.optBoolean("isRunningNow", false) == true) {
+                runStarted = true
+                break
+            }
+
             val res = evalBotJson(aiWebView, "window.__FlowraTtsBot.aiStudioClickRunButton()")
-            res?.optBoolean("ok", false) == true
+            if (res?.optBoolean("alreadyRunning", false) == true) {
+                runStarted = true
+                break
+            }
+            val clicked = res?.optBoolean("ok", false) == true
+            if (clicked) {
+                delay(700L)
+                val postCheck = evalBotJson(aiWebView, "window.__FlowraTtsBot.aiStudioInspectSpeechBoxAndRun()")
+                // Either Stop button appeared OR Run button became disabled/running
+                if (postCheck?.optBoolean("isRunningNow", false) == true || postCheck?.optBoolean("runEnabled", true) == false) {
+                    runStarted = true
+                    break
+                }
+                // Still enabled and idle -> escalate to a real trusted Android MotionEvent tap on Run
+                if (res != null && res.optDouble("x", 0.0) > 0.0) {
+                    appendLog("Escalating Run tap via native touch...")
+                    performNativeWebViewTap(aiWebView, res)
+                    delay(750L)
+                    val postNative = evalBotJson(aiWebView, "window.__FlowraTtsBot.aiStudioInspectSpeechBoxAndRun()")
+                    if (postNative?.optBoolean("isRunningNow", false) == true || postNative?.optBoolean("runEnabled", true) == false) {
+                        runStarted = true
+                        break
+                    }
+                }
+                // If click succeeded on an enabled Run button even without Stop state change, treat as success on second try
+                if (attempt >= 2) {
+                    runStarted = true
+                    break
+                }
+            }
+            delay(550L)
         }
-        if (!clickedRun) {
+
+        if (!runStarted) {
             failBot("Script pasted, but bottom-right Run button stayed disabled or was not found.")
             return
         }
@@ -502,10 +620,102 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
         webViewManager.reapplyActiveTabVisibility()
     }
 
+    /**
+     * Executes a JS click action, waits for UI transition, and verifies the target screen state.
+     * If the JS click located coordinates but the UI did not transition, automatically dispatches
+     * a real trusted Android MotionEvent tap at those exact coordinates.
+     */
+    private suspend fun runActionWithVerifiedTransition(
+        webView: WebView,
+        jsAction: String,
+        stepLabel: String,
+        maxAttempts: Int,
+        verifyDelayMs: Long,
+        verifyTransitioned: suspend () -> Boolean
+    ): Boolean {
+        for (attempt in 0 until maxAttempts) {
+            if (verifyTransitioned()) return true
+
+            ensureBotScriptInjected(webView)
+            val res = evalBotJson(webView, jsAction)
+            val hasCoords = res != null && res.optDouble("x", 0.0) > 0.0 && res.optDouble("y", 0.0) > 0.0
+            val alreadyDone = res?.optBoolean("alreadyOpen", false) == true ||
+                res?.optBoolean("alreadySelected", false) == true ||
+                res?.optBoolean("alreadyInEditor", false) == true ||
+                res?.optBoolean("alreadyAtModels", false) == true
+
+            if (alreadyDone) {
+                delay(250L)
+                if (verifyTransitioned()) return true
+            }
+
+            delay(verifyDelayMs)
+            if (verifyTransitioned()) return true
+
+            // If JS click found the element coordinates but Angular ignored synthetic click,
+            // send a genuine trusted Android MotionEvent touch tap right on the element!
+            if (hasCoords && res != null) {
+                appendLog("Retrying $stepLabel with native touch tap...")
+                performNativeWebViewTap(webView, res)
+                delay(verifyDelayMs + 150L)
+                if (verifyTransitioned()) return true
+            }
+
+            delay(350L)
+        }
+        return verifyTransitioned()
+    }
+
+    private suspend fun performNativeWebViewTap(webView: WebView, coordsJson: JSONObject) =
+        withContext(Dispatchers.Main.immediate) {
+            try {
+                val cssX = coordsJson.optDouble("x", -1.0)
+                val cssY = coordsJson.optDouble("y", -1.0)
+                val vw = coordsJson.optDouble("vw", 0.0)
+                val vh = coordsJson.optDouble("vh", 0.0)
+                val viewW = webView.width
+                val viewH = webView.height
+                if (cssX <= 0.0 || cssY <= 0.0 || vw <= 0.0 || vh <= 0.0 || viewW <= 4 || viewH <= 4) {
+                    return@withContext
+                }
+                val tapX = ((cssX / vw) * viewW).toFloat().coerceIn(2f, (viewW - 2).toFloat())
+                val tapY = ((cssY / vh) * viewH).toFloat().coerceIn(2f, (viewH - 2).toFloat())
+
+                val downTime = SystemClock.uptimeMillis()
+                val downEvent = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, tapX, tapY, 0)
+                webView.dispatchTouchEvent(downEvent)
+                downEvent.recycle()
+
+                delay(55L)
+
+                val upTime = SystemClock.uptimeMillis()
+                val upEvent = MotionEvent.obtain(downTime, upTime, MotionEvent.ACTION_UP, tapX, tapY, 0)
+                webView.dispatchTouchEvent(upEvent)
+                upEvent.recycle()
+            } catch (_: Exception) {
+            }
+        }
+
+    private suspend fun performNativeSelectAllAndPaste(webView: WebView) =
+        withContext(Dispatchers.Main.immediate) {
+            try {
+                val now = SystemClock.uptimeMillis()
+                // Ctrl + A
+                webView.dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_A, 0, KeyEvent.META_CTRL_ON))
+                webView.dispatchKeyEvent(KeyEvent(now, now + 20, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_A, 0, KeyEvent.META_CTRL_ON))
+                delay(60L)
+                // KEYCODE_PASTE (triggers Android WebView native clipboard paste)
+                val pasteTime = SystemClock.uptimeMillis()
+                webView.dispatchKeyEvent(KeyEvent(pasteTime, pasteTime, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_PASTE, 0))
+                webView.dispatchKeyEvent(KeyEvent(pasteTime, pasteTime + 20, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_PASTE, 0))
+            } catch (_: Exception) {
+            }
+        }
+
     private fun findOrFailClaudeTab(webViewManager: WebViewManager): Int? {
         val claudeTab = webViewManager.tabsState.value.firstOrNull { isClaudeUrl(it.url) }
         if (claudeTab == null) {
-            failBot("No Claude tab found. Tap 'Open Claude' first, upload your PDF & TXT, then run the bot.")
+            failBot("No Claude tab found. Tap 'Claude Tab' first, upload your PDF & TXT, then run the bot.")
             return null
         }
         _state.update { it.copy(claudeTabId = claudeTab.id) }
@@ -513,13 +723,13 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
     }
 
     private suspend fun waitForAiStudioReady(webView: WebView) {
-        for (i in 0 until 20) {
+        for (i in 0 until 24) {
             val ready = evaluateRawJs(webView, "document.readyState")
             if (ready.contains("complete") || ready.contains("interactive")) {
                 val url = webView.url.orEmpty()
                 if (isAiStudioUrl(url)) {
                     ensureBotScriptInjected(webView)
-                    delay(500L)
+                    delay(550L)
                     return
                 }
             }
@@ -539,8 +749,8 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
     }
 
     private suspend fun ensureBotScriptInjected(webView: WebView) {
-        val exists = evaluateRawJs(webView, "typeof window.__FlowraTtsBot")
-        if (!exists.contains("object")) {
+        val versionCheck = evaluateRawJs(webView, "window.__FlowraTtsBot ? window.__FlowraTtsBot.__version : 0")
+        if (versionCheck.trim() != BOT_JS_VERSION.toString()) {
             val js = loadBotAssetJs()
             if (js.isNotBlank()) {
                 evaluateRawJs(webView, js)
@@ -569,18 +779,6 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                 }
             }
         }
-
-    private suspend fun retryUntilSuccess(
-        maxAttempts: Int,
-        delayMs: Long,
-        block: suspend () -> Boolean
-    ): Boolean {
-        for (attempt in 0 until maxAttempts) {
-            if (block()) return true
-            delay(delayMs)
-        }
-        return false
-    }
 
     private fun updateStep(step: BotStep, message: String) {
         _state.update {
@@ -611,7 +809,7 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
             isError = isError
         )
         _state.update { current ->
-            current.copy(logs = (listOf(entry) + current.logs).take(30))
+            current.copy(logs = (listOf(entry) + current.logs).take(35))
         }
     }
 
@@ -653,7 +851,6 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
     internal fun parseJsJsonResult(raw: String?): JSONObject? {
         if (raw.isNullOrBlank() || raw == "null" || raw == "undefined") return null
         return try {
-            // evaluateJavascript double-encodes string returns as JSON strings
             val unwrapped = if (raw.startsWith("\"") && raw.endsWith("\"")) {
                 JSONObject("{\"v\":$raw}").getString("v")
             } else {

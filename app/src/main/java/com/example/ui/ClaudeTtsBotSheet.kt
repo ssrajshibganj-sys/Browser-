@@ -209,7 +209,7 @@ fun ClaudeTtsBotSheet(
                             style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
                         )
                         Text(
-                            text = "Video ${state.videoNumber} · ${state.targetModelName}",
+                            text = "Video ${state.videoNumber} · ${state.targetModelName} · v2",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -337,34 +337,34 @@ fun ClaudeTtsBotSheet(
                     } else {
                         Button(
                             onClick = {
-                                onStartAutoWatch()
-                                onDismiss()
-                            },
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(48.dp)
-                                .testTag("bot_auto_watch_button")
-                        ) {
-                            Icon(Icons.Default.Visibility, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("Auto-Watch Claude & Run TTS", fontWeight = FontWeight.SemiBold)
-                        }
-
-                        OutlinedButton(
-                            onClick = {
                                 onCopyAndRunNow()
                                 onDismiss()
                             },
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(46.dp)
+                                .height(48.dp)
                                 .testTag("bot_copy_and_run_now_button")
                         ) {
                             Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text("Copy Claude Script & Run Now", fontWeight = FontWeight.Medium)
+                            Text("Copy Claude Script & Run Now", fontWeight = FontWeight.SemiBold)
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                onStartAutoWatch()
+                                onDismiss()
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(46.dp)
+                                .testTag("bot_auto_watch_button")
+                        ) {
+                            Icon(Icons.Default.Visibility, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Auto-Watch New Claude Reply", fontWeight = FontWeight.Medium)
                         }
                     }
 

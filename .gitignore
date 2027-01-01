@@ -26,3 +26,5 @@ build/
 dist/
 coverage/
 *.log
+public/assets/aistudio/
+
