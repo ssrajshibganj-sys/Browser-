@@ -85,7 +85,7 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
         const val AI_STUDIO_DEFAULT_URL = "https://aistudio.google.com/prompts/new_chat"
         const val GEMINI_DEFAULT_URL = "https://gemini.google.com/app"
         const val ARENA_DEFAULT_URL = "https://arena.ai"
-        private const val BOT_JS_VERSION = 6
+        private const val BOT_JS_VERSION = 7
         private const val BOT_PREFS_NAME = "flowra_bot_prefs"
         private const val KEY_CLAUDE_PROMPT_SCRIPT = "claude_prompt_script"
         private const val KEY_ARENA_MAIN_PROMPT = "arena_main_prompt"
@@ -274,7 +274,7 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                 selectedPdfName = safeName,
                 selectedPdfUri = uri.toString(),
                 selectedPdfSizeBytes = sizeBytes.coerceAtLeast(0L),
-                statusMessage = "PDF ready ($safeName). Tap 'Start PDF Automation' to auto-upload to Claude.",
+                statusMessage = "PDF ready ($safeName). Tap 'Run Full Bot' to start from Step 1.",
                 errorMessage = null
             )
         }
@@ -364,32 +364,94 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
     }
 
     /**
-     * Full hands-free PDF -> Claude -> AI Studio TTS -> Gemini SRT/JSON automation:
-     * 1. Switches to Claude tab & silently uploads the PDF from PDF Folder.
+     * Single unified entry point for the "Run Full Bot" button:
+     * - If a PDF is selected in PDF Folder OR a Claude Script prompt is configured:
+     *   Starts cleanly from Step 1 (auto-uploads PDF if selected -> pastes Claude Script -> clicks Send
+     *   -> waits & copies Claude reply -> AI Studio TTS -> Gemini SRT/JSON -> Arena.ai New Chat + Main Prompt).
+     * - Otherwise (no PDF & no Claude Script):
+     *   Inspects Claude: if a script reply already exists, copies it and runs AI Studio -> Gemini -> Arena.ai;
+     *   if Claude is empty or still generating, watches Claude automatically until the reply finishes.
+     */
+    fun runFullBot(webViewManager: WebViewManager) {
+        val current = _state.value
+        if (current.hasSelectedPdf || current.claudePromptScript.trim().isNotBlank()) {
+            startPdfFullAutomation(webViewManager)
+            return
+        }
+
+        // No PDF & no Claude Script configured: inspect Claude tab and either copy immediately or auto-watch
+        activeJob?.cancel()
+        activeJob = botScope.launch {
+            try {
+                refreshDetectedTabs(webViewManager)
+                val claudeTabId = openOrFocusClaudeTab(webViewManager)
+                if (claudeTabId == null) {
+                    failBot("Could not open Claude tab.")
+                    return@launch
+                }
+                webViewManager.selectTab(claudeTabId)
+                webViewManager.reapplyActiveTabVisibility()
+                val claudeWebView = webViewManager.getWebViewForTab(claudeTabId)
+                if (claudeWebView == null) {
+                    failBot("Claude WebView is not ready yet.")
+                    return@launch
+                }
+                ensureBotScriptInjected(claudeWebView)
+                delay(250L)
+                val snapshot = inspectClaude(claudeWebView)
+                val hasResponse = snapshot?.optBoolean("hasResponse", false) == true
+                val isStreaming = snapshot?.optBoolean("isStreaming", false) == true
+                if (hasResponse && !isStreaming) {
+                    val script = snapshot?.optString("fullScript", "")?.trim().orEmpty()
+                    if (script.length >= 20) {
+                        executeFullAutomationPipeline(webViewManager, script)
+                        return@launch
+                    }
+                }
+                startAutoWatchClaudeAndRun(webViewManager)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failBot("Bot start failed: ${e.message ?: "Unknown error"}")
+            }
+        }
+    }
+
+    /**
+     * Full hands-free PDF + Claude Script -> Claude -> AI Studio TTS -> Gemini SRT/JSON -> Arena.ai automation:
+     * 1. Switches to Claude tab & silently uploads the PDF from PDF Folder (if selected).
      * 2. Pastes the custom "Claude Script" prompt text & clicks the Send arrow icon.
      * 3. Waits for Claude's new reply to finish, copies the script, and runs the entire
-     *    AI Studio (Algenib + Friendly + Auto-Pause + WAV Download) & Gemini (Srt file) pipeline.
+     *    AI Studio (Algenib + Friendly + Auto-Pause + WAV Download), Gemini (Srt file), & Arena.ai pipeline.
      */
     fun startPdfFullAutomation(webViewManager: WebViewManager) {
         val current = _state.value
-        if (!current.hasSelectedPdf) {
-            failBot("Please upload a PDF file in the PDF Folder section first.")
+        val hasPdf = current.hasSelectedPdf
+        val customPrompt = current.claudePromptScript.trim()
+        if (!hasPdf && customPrompt.isBlank()) {
+            failBot("Please upload a PDF in PDF Folder or paste a Claude Script first.")
             return
         }
-        val pdfUri = try {
-            Uri.parse(current.selectedPdfUri)
-        } catch (_: Exception) {
-            failBot("Selected PDF file URI is invalid. Please pick the PDF again.")
-            return
+        val pdfUri: Uri? = if (hasPdf) {
+            try {
+                Uri.parse(current.selectedPdfUri)
+            } catch (_: Exception) {
+                failBot("Selected PDF file URI is invalid. Please pick the PDF again.")
+                return
+            }
+        } else {
+            null
         }
         val pdfName = current.selectedPdfName.ifBlank { "document.pdf" }
-        val customPrompt = current.claudePromptScript.trim()
 
         activeJob?.cancel()
         activeJob = botScope.launch {
             try {
                 refreshDetectedTabs(webViewManager)
-                updateStep(BotStep.UPLOADING_PDF_TO_CLAUDE, "Opening Claude & uploading $pdfName...")
+                updateStep(
+                    if (hasPdf) BotStep.UPLOADING_PDF_TO_CLAUDE else BotStep.SENDING_CLAUDE_PROMPT,
+                    if (hasPdf) "Opening Claude & uploading $pdfName..." else "Opening Claude & pasting Claude Script..."
+                )
                 val claudeTabId = openOrFocusClaudeTab(webViewManager)
                 if (claudeTabId == null) {
                     failBot("Could not open Claude tab.")
@@ -409,11 +471,13 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
 
                 // Wait for Claude's prompt composer to be mounted (up to 15s)
                 var composerReady = false
+                var baselinePathname = ""
                 for (waitTick in 0 until 20) {
                     ensureBotScriptInjected(claudeWebView)
                     val comp = evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeInspectComposer(${JSONObject.quote(pdfName)})")
                     if (comp?.optBoolean("hasInput", false) == true) {
                         composerReady = true
+                        baselinePathname = comp.optString("pathname", "")
                         break
                     }
                     delay(750L)
@@ -428,71 +492,75 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                 val baselineMsgCount = baseline?.optInt("messageCount", 0) ?: 0
                 val baselineLength = baseline?.optInt("scriptLength", 0) ?: 0
                 val baselineLastSig = baseline?.optString("lastSignature", "") ?: ""
+                val quotedPdfName = JSONObject.quote(pdfName)
 
-                // Step 1: Silently auto-upload the picked PDF into Claude via WebView file-chooser hook
-                appendLog("Auto-uploading PDF ($pdfName) to Claude...")
-                armPendingAutoUploadUri(pdfUri)
-                var pdfAttached = false
-                try {
-                    for (attempt in 0 until 6) {
-                        if (pendingAutoUploadUriRef.get() == null) {
-                            pdfAttached = true
-                            break
-                        }
-                        ensureBotScriptInjected(claudeWebView)
-                        val trigRes = evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeTriggerFileUpload()")
-                        delay(600L)
-                        if (pendingAutoUploadUriRef.get() == null) {
-                            pdfAttached = true
-                            break
-                        }
-                        if (trigRes != null && trigRes.optBoolean("clickedAttachButton", false) && trigRes.optDouble("x", 0.0) > 0.0 && attempt >= 1) {
-                            performNativeWebViewTap(claudeWebView, trigRes)
-                            delay(600L)
-                        }
-                        if (pendingAutoUploadUriRef.get() == null) {
-                            pdfAttached = true
-                            break
-                        }
-                        val menuRes = evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeClickUploadFileMenuItem()")
-                        delay(700L)
-                        if (pendingAutoUploadUriRef.get() == null) {
-                            pdfAttached = true
-                            break
-                        }
-                        if (menuRes != null && menuRes.optDouble("x", 0.0) > 0.0) {
-                            appendLog("Retrying Claude upload menu with native touch tap...")
-                            performNativeWebViewTap(claudeWebView, menuRes)
-                            delay(800L)
+                // Step 1: Silently auto-upload the picked PDF into Claude via WebView file-chooser hook (if selected)
+                if (pdfUri != null) {
+                    appendLog("Auto-uploading PDF ($pdfName) to Claude...")
+                    armPendingAutoUploadUri(pdfUri)
+                    var pdfAttached = false
+                    try {
+                        for (attempt in 0 until 7) {
                             if (pendingAutoUploadUriRef.get() == null) {
                                 pdfAttached = true
                                 break
                             }
+                            ensureBotScriptInjected(claudeWebView)
+                            // Attempt 0 tries direct PDF-compatible <input type="file">; retries open '+' menu with real user gesture
+                            val skipDirect = attempt >= 1
+                            val trigRes = evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeTriggerFileUpload($skipDirect)")
+                            delay(650L)
+                            if (pendingAutoUploadUriRef.get() == null) {
+                                pdfAttached = true
+                                break
+                            }
+                            if (trigRes != null && trigRes.optBoolean("clickedAttachButton", false) && trigRes.optDouble("x", 0.0) > 0.0) {
+                                performNativeWebViewTap(claudeWebView, trigRes)
+                                delay(650L)
+                            }
+                            if (pendingAutoUploadUriRef.get() == null) {
+                                pdfAttached = true
+                                break
+                            }
+                            val menuRes = evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeClickUploadFileMenuItem()")
+                            delay(700L)
+                            if (pendingAutoUploadUriRef.get() == null) {
+                                pdfAttached = true
+                                break
+                            }
+                            if (menuRes != null && menuRes.optDouble("x", 0.0) > 0.0) {
+                                appendLog("Retrying Claude upload menu with native touch tap...")
+                                performNativeWebViewTap(claudeWebView, menuRes)
+                                delay(850L)
+                                if (pendingAutoUploadUriRef.get() == null) {
+                                    pdfAttached = true
+                                    break
+                                }
+                            }
+                            delay(500L)
                         }
-                        delay(500L)
+                    } finally {
+                        if (!pdfAttached) {
+                            pendingAutoUploadUriRef.set(null)
+                        }
                     }
-                } finally {
+
                     if (!pdfAttached) {
-                        pendingAutoUploadUriRef.set(null)
+                        failBot("Could not upload $pdfName into Claude automatically.")
+                        return@launch
                     }
-                }
+                    appendLog("PDF attached to Claude! Waiting for Claude to finish processing PDF...")
 
-                if (!pdfAttached) {
-                    failBot("Could not upload $pdfName into Claude automatically.")
-                    return@launch
-                }
-                appendLog("PDF attached to Claude! Waiting for Claude to finish processing PDF...")
-
-                // Wait briefly for attachment chip to render in Claude composer
-                val quotedPdfName = JSONObject.quote(pdfName)
-                for (attTick in 0 until 10) {
-                    delay(500L)
-                    val comp = evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeInspectComposer($quotedPdfName)")
-                    if (comp?.optBoolean("hasAttachment", false) == true) {
-                        break
+                    // Wait for attachment chip to appear (large 20+ MB PDFs can take several seconds)
+                    for (attTick in 0 until 24) {
+                        delay(600L)
+                        val comp = evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeInspectComposer($quotedPdfName)")
+                        if (comp?.optBoolean("hasAttachment", false) == true && comp.optBoolean("isUploading", false) == false) {
+                            break
+                        }
                     }
+                    delay(800L)
                 }
-                delay(1000L)
 
                 // Step 2: Paste custom "Claude Script" prompt (if provided) & click upward Send arrow icon
                 updateStep(
@@ -528,38 +596,53 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                         delay(500L)
                     }
                     if (!typedOk) {
-                        failBot("PDF uploaded, but could not paste Claude Script text into Claude prompt box.")
+                        failBot("Could not paste Claude Script text into Claude prompt box.")
                         return@launch
                     }
                     appendLog("Pasted Claude Script (${customPrompt.length} chars) into Claude.")
                     delay(500L)
                 }
 
-                // Wait for Claude's upward arrow Send button to become enabled (PDF upload ready) & click it!
+                // Wait for Claude's upward arrow Send button to become enabled (large PDF upload may take up to ~60s) & click it!
                 var sentOk = false
-                for (attempt in 0 until 35) {
+                for (attempt in 0 until 75) {
                     ensureBotScriptInjected(claudeWebView)
+                    val preComp = evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeInspectComposer($quotedPdfName)")
+                    if (preComp?.optBoolean("isUploading", false) == true) {
+                        if (attempt % 4 == 0) {
+                            _state.update {
+                                it.copy(statusMessage = "Uploading $pdfName to Claude...")
+                            }
+                        }
+                        delay(1000L)
+                        continue
+                    }
+
                     val sendRes = evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeClickSendButton()")
                     if (sendRes?.optBoolean("ok", false) == true) {
-                        delay(750L)
+                        delay(850L)
                         val postState = inspectClaude(claudeWebView)
                         val postComp = evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeInspectComposer($quotedPdfName)")
                         val startedStreaming = postState?.optBoolean("isStreaming", false) == true
                         val promptCleared = customPrompt.isNotBlank() && (postComp?.optInt("promptLength", 1) ?: 1) == 0
                         val msgIncreased = (postState?.optInt("messageCount", 0) ?: 0) > baselineMsgCount
-                        if (startedStreaming || promptCleared || msgIncreased) {
+                        val postPath = postComp?.optString("pathname", "") ?: ""
+                        val urlChangedToChat = baselinePathname.contains("/new") && postPath.contains("/chat/")
+                        if (startedStreaming || promptCleared || msgIncreased || urlChangedToChat) {
                             sentOk = true
                             break
                         }
                         if (sendRes.optDouble("x", 0.0) > 0.0) {
                             appendLog("Retrying Claude Send arrow with native touch tap...")
                             performNativeWebViewTap(claudeWebView, sendRes)
-                            delay(850L)
+                            delay(950L)
                             val postNative = inspectClaude(claudeWebView)
                             val postNativeComp = evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeInspectComposer($quotedPdfName)")
+                            val nativePath = postNativeComp?.optString("pathname", "") ?: ""
                             if (postNative?.optBoolean("isStreaming", false) == true ||
                                 (customPrompt.isNotBlank() && (postNativeComp?.optInt("promptLength", 1) ?: 1) == 0) ||
-                                (postNative?.optInt("messageCount", 0) ?: 0) > baselineMsgCount
+                                (postNative?.optInt("messageCount", 0) ?: 0) > baselineMsgCount ||
+                                (baselinePathname.contains("/new") && nativePath.contains("/chat/"))
                             ) {
                                 sentOk = true
                                 break
@@ -573,9 +656,9 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                     failBot("Uploaded PDF & prompt to Claude, but could not trigger the Send arrow button.")
                     return@launch
                 }
-                appendLog("Sent PDF + Claude Script to Claude! Waiting for Claude to finish generating script...")
+                appendLog("Sent to Claude! Waiting for Claude to finish generating script...")
 
-                // Step 3: Wait for Claude's NEW response to finish streaming -> copy -> run full AI Studio + Gemini pipeline!
+                // Step 3: Wait for Claude's NEW response to finish streaming -> copy -> run full AI Studio + Gemini + Arena pipeline!
                 updateStep(BotStep.WATCHING_CLAUDE, "Waiting for Claude to generate your script...")
                 var sawStreamingOrGrowth = false
                 var stableTicks = 0
@@ -619,7 +702,7 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                             stableTicks = 1
                         }
                         if (stableTicks >= 2) {
-                            appendLog("Claude finished generating script (${script.length} chars)! Starting AI Studio & Gemini...")
+                            appendLog("Claude finished generating script (${script.length} chars)! Starting AI Studio -> Gemini -> Arena...")
                             executeFullAutomationPipeline(webViewManager, script)
                             return@launch
                         }
@@ -630,7 +713,7 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                failBot("PDF automation failed: ${e.message ?: "Unknown error"}")
+                failBot("Full bot automation failed: ${e.message ?: "Unknown error"}")
             }
         }
     }

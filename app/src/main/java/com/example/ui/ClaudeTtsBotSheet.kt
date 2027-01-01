@@ -39,7 +39,6 @@ import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.SmartToy
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.UploadFile
-import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -281,7 +280,6 @@ fun ClaudeTtsBotSheet(
     onPickPdf: () -> Unit,
     onClearPdf: () -> Unit,
     onClaudePromptScriptChange: (String) -> Unit,
-    onStartPdfAutomation: () -> Unit,
     onOpenClaudeTab: () -> Unit,
     onOpenAiStudioTab: () -> Unit,
     onOpenGeminiTab: () -> Unit,
@@ -289,8 +287,7 @@ fun ClaudeTtsBotSheet(
     onArenaMainPromptChange: (String) -> Unit,
     onArenaAutoSendChange: (Boolean) -> Unit,
     onRunArenaWithLastOutput: () -> Unit,
-    onStartAutoWatch: () -> Unit,
-    onCopyAndRunNow: () -> Unit,
+    onRunFullBot: () -> Unit,
     onRunWithCustomScript: (String) -> Unit,
     onRunGeminiWithLastAudio: () -> Unit,
     onStopBot: () -> Unit,
@@ -346,7 +343,7 @@ fun ClaudeTtsBotSheet(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "Video ${state.videoNumber} · ${state.targetVoiceName} · ${state.arenaTargetModel} · v6",
+                            text = "Video ${state.videoNumber} · ${state.targetVoiceName} · ${state.arenaTargetModel} · v7",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -577,33 +574,6 @@ fun ClaudeTtsBotSheet(
                                     .fillMaxWidth()
                                     .testTag("claude_script_prompt_input")
                             )
-
-                            // Activates once a PDF is uploaded
-                            if (!state.isBusy) {
-                                Button(
-                                    onClick = {
-                                        onStartPdfAutomation()
-                                        onDismiss()
-                                    },
-                                    enabled = state.hasSelectedPdf,
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(48.dp)
-                                        .testTag("bot_start_pdf_automation_button")
-                                ) {
-                                    Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text(
-                                        text = if (state.hasSelectedPdf) {
-                                            "Start Full PDF Automation"
-                                        } else {
-                                            "Upload PDF First to Activate Automation"
-                                        },
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                }
-                            }
                         }
                     }
 
@@ -730,7 +700,40 @@ fun ClaudeTtsBotSheet(
                         }
                     }
 
-                    // 2. Paired Browser Tabs (Claude + AI Studio + Gemini + Arena.ai)
+                    // 2. Single Unified Primary Action: Run Full Bot / Stop Running Bot
+                    if (state.isBusy) {
+                        Button(
+                            onClick = onStopBot,
+                            colors = ButtonDefaults.buttonColors(containerColor = ChromeErrorRed),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(50.dp)
+                                .testTag("bot_stop_button")
+                        ) {
+                            Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(20.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Stop Running Bot", fontWeight = FontWeight.Bold)
+                        }
+                    } else {
+                        Button(
+                            onClick = {
+                                onRunFullBot()
+                                onDismiss()
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(52.dp)
+                                .testTag("bot_run_full_button")
+                        ) {
+                            Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Run Full Bot", fontWeight = FontWeight.Bold)
+                        }
+                    }
+
+                    // 3. Paired Browser Tabs (Claude + AI Studio + Gemini + Arena.ai)
                     Text(
                         text = "Connected Browser Tabs (4)",
                         style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
@@ -788,55 +791,6 @@ fun ClaudeTtsBotSheet(
                                 },
                                 modifier = Modifier.weight(1f)
                             )
-                        }
-                    }
-
-                    // 3. Primary Controls
-                    if (state.isBusy) {
-                        Button(
-                            onClick = onStopBot,
-                            colors = ButtonDefaults.buttonColors(containerColor = ChromeErrorRed),
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(48.dp)
-                                .testTag("bot_stop_button")
-                        ) {
-                            Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("Stop Running Bot", fontWeight = FontWeight.SemiBold)
-                        }
-                    } else {
-                        Button(
-                            onClick = {
-                                onCopyAndRunNow()
-                                onDismiss()
-                            },
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(48.dp)
-                                .testTag("bot_copy_and_run_now_button")
-                        ) {
-                            Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("Copy Claude Script & Run Full Bot", fontWeight = FontWeight.SemiBold)
-                        }
-
-                        OutlinedButton(
-                            onClick = {
-                                onStartAutoWatch()
-                                onDismiss()
-                            },
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(46.dp)
-                                .testTag("bot_auto_watch_button")
-                        ) {
-                            Icon(Icons.Default.Visibility, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("Auto-Watch New Claude Reply", fontWeight = FontWeight.Medium)
                         }
                     }
 

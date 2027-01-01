@@ -1,5 +1,5 @@
 (function () {
-  var BOT_VERSION = 6;
+  var BOT_VERSION = 7;
   if (window.__FlowraTtsBot && window.__FlowraTtsBot.__version === BOT_VERSION) {
     return;
   }
@@ -470,20 +470,29 @@
   }
 
   function findClaudeUploadMenuOption() {
-    var nodes = queryAllDeep('button, [role="menuitem"], [role="option"], [role="button"], li, div, span').filter(isInViewport);
+    var nodes = queryAllDeep('button, [role="menuitem"], [role="option"], [role="button"], label, li, div, span').filter(isInViewport);
     var best = null;
     var bestLen = 999;
     for (var i = 0; i < nodes.length; i++) {
       var el = nodes[i];
       var txt = normText(el).toLowerCase();
+      if (!txt || txt.length > 48) continue;
       if (
         txt === 'upload a file' ||
         txt === 'upload files' ||
         txt === 'upload file' ||
         txt === 'add files or photos' ||
+        txt === 'add photos or files' ||
         txt === 'add files' ||
+        txt === 'files and photos' ||
+        txt === 'photos and files' ||
         txt === 'upload from device' ||
-        (txt.indexOf('upload') !== -1 && txt.indexOf('file') !== -1 && txt.length < 36)
+        txt === 'upload from computer' ||
+        txt === 'choose file' ||
+        txt === 'choose files' ||
+        txt === 'add pdf' ||
+        (txt.indexOf('upload') !== -1 && (txt.indexOf('file') !== -1 || txt.indexOf('device') !== -1 || txt.indexOf('pdf') !== -1 || txt.indexOf('doc') !== -1) && txt.length < 40) ||
+        (txt.indexOf('add') !== -1 && txt.indexOf('file') !== -1 && txt.length < 36)
       ) {
         if (txt.length < bestLen) {
           bestLen = txt.length;
@@ -495,6 +504,8 @@
   }
 
   function findClaudeAttachButton(composerRoot) {
+    var inputEl = findClaudePromptInput();
+    var inputRect = inputEl ? inputEl.getBoundingClientRect() : null;
     var scope = composerRoot || document;
     var buttons = queryAllDeep('button, [role="button"]', scope).filter(isInViewport);
     if (buttons.length === 0) {
@@ -506,24 +517,60 @@
       var btn = buttons[i];
       var r = btn.getBoundingClientRect();
       if (r.width < 18 || r.width > 76 || r.height < 18 || r.height > 76) continue;
-      if (r.left > window.innerWidth * 0.55) continue;
+      if (r.left > window.innerWidth * 0.5) continue;
+      // Ignore top navigation / sidebar toggle buttons at the top of the screen
+      if (r.top < window.innerHeight * 0.16) continue;
+
       var aria = (btn.getAttribute('aria-label') || '').toLowerCase();
       var testId = (btn.getAttribute('data-testid') || '').toLowerCase();
       var txt = normText(btn).toLowerCase();
       var html = (btn.innerHTML || '').toLowerCase();
-      if (aria.indexOf('sidebar') !== -1 || aria.indexOf('menu') !== -1 || aria.indexOf('send') !== -1) continue;
+
+      if (
+        aria.indexOf('sidebar') !== -1 ||
+        aria.indexOf('navigation') !== -1 ||
+        aria.indexOf('send') !== -1 ||
+        aria.indexOf('voice') !== -1 ||
+        aria.indexOf('mic') !== -1 ||
+        aria.indexOf('model') !== -1 ||
+        txt === 'chat'
+      ) {
+        continue;
+      }
 
       var score = 0;
-      if (aria.indexOf('upload') !== -1 || aria.indexOf('attach') !== -1 || aria.indexOf('add file') !== -1 || aria.indexOf('add content') !== -1 || aria.indexOf('file') !== -1) {
+      if (
+        aria.indexOf('upload') !== -1 ||
+        aria.indexOf('attach') !== -1 ||
+        aria.indexOf('add file') !== -1 ||
+        aria.indexOf('add content') !== -1 ||
+        aria.indexOf('file') !== -1 ||
+        aria.indexOf('toggle menu') !== -1 ||
+        aria.indexOf('open menu') !== -1
+      ) {
         score += 150;
       }
-      if (testId.indexOf('upload') !== -1 || testId.indexOf('attach') !== -1 || testId.indexOf('file') !== -1 || testId.indexOf('input-menu') !== -1) {
-        score += 140;
+      if (
+        testId.indexOf('input-menu-plus') !== -1 ||
+        testId.indexOf('input-menu') !== -1 ||
+        testId.indexOf('upload') !== -1 ||
+        testId.indexOf('attach') !== -1 ||
+        testId.indexOf('file') !== -1 ||
+        testId.indexOf('plus') !== -1
+      ) {
+        score += 170;
       }
       if (txt === '+' || html.indexOf('paperclip') !== -1 || html.indexOf('plus') !== -1) {
-        score += 90;
+        score += 110;
       }
-      if (r.left <= 110 && r.top >= window.innerHeight * 0.25) {
+      // On claude.ai/new mobile, the '+' button sits at the far left of the composer toolbar right below the text input
+      if (html.indexOf('<svg') !== -1 && txt.length === 0 && r.left <= 84) {
+        score += 95;
+      }
+      if (inputRect && r.top >= inputRect.top - 12 && r.top <= inputRect.bottom + 90) {
+        score += 65;
+      }
+      if (r.left <= 95 && r.top >= window.innerHeight * 0.25) {
         score += 40;
       }
       if (score > bestScore) {
@@ -550,6 +597,7 @@
       var r = btn.getBoundingClientRect();
       if (r.width < 22 || r.width > 82 || r.height < 22 || r.height > 82) continue;
       if (r.right < window.innerWidth * 0.55) continue;
+      if (r.top < window.innerHeight * 0.16) continue;
 
       var aria = (btn.getAttribute('aria-label') || '').toLowerCase();
       var testId = (btn.getAttribute('data-testid') || '').toLowerCase();
@@ -561,39 +609,58 @@
         aria.indexOf('attach') !== -1 ||
         aria.indexOf('upload') !== -1 ||
         aria.indexOf('microphone') !== -1 ||
+        aria.indexOf('dictat') !== -1 ||
+        aria.indexOf('record') !== -1 ||
+        aria.indexOf('speech') !== -1 ||
+        aria.indexOf('audio') !== -1 ||
         aria.indexOf('voice') !== -1 ||
+        aria.indexOf('mic') !== -1 ||
         aria.indexOf('model') !== -1 ||
         aria.indexOf('style') !== -1 ||
         aria.indexOf('tool') !== -1 ||
+        aria.indexOf('menu') !== -1 ||
         aria.indexOf('remove') !== -1 ||
-        aria.indexOf('close') !== -1
+        aria.indexOf('close') !== -1 ||
+        testId.indexOf('voice') !== -1 ||
+        testId.indexOf('mic') !== -1 ||
+        testId.indexOf('model') !== -1
       ) {
+        continue;
+      }
+      if (txt.length > 0 && txt !== 'send' && txt !== '↑') {
         continue;
       }
 
       var score = 0;
       if (aria === 'send message' || aria === 'send' || aria.indexOf('send message') !== -1 || aria.indexOf('submit') !== -1) {
-        score += 200;
+        score += 240;
       } else if (aria.indexOf('send') !== -1) {
-        score += 150;
-      }
-      if (testId.indexOf('send') !== -1 || testId.indexOf('submit') !== -1) {
         score += 170;
       }
+      if (testId.indexOf('send') !== -1 || testId.indexOf('submit') !== -1) {
+        score += 190;
+      }
       if (btn.getAttribute('type') === 'submit') {
-        score += 120;
+        score += 140;
       }
+      // Accent-colored send button (terracotta/orange/white-filled circular or rounded button on Claude)
+      try {
+        var bg = window.getComputedStyle(btn).backgroundColor || '';
+        var rgb = parseRgb(bg);
+        if (rgb && (rgb.r >= 150 || (rgb.r + rgb.g + rgb.b) > 360)) {
+          score += 90;
+        }
+      } catch (e) {}
       if (html.indexOf('<svg') !== -1 && txt.length === 0) {
-        score += 60;
+        score += 55;
       }
-      // Prefer the rightmost button sitting near the composer vertically
-      if (inputRect && Math.abs(r.top - inputRect.bottom) < 110 && r.left > window.innerWidth * 0.72) {
+      if (inputRect && r.top >= inputRect.top - 20 && r.top <= inputRect.bottom + 115 && r.left > window.innerWidth * 0.72) {
         score += 75;
       }
       if (r.right >= window.innerWidth - 70) {
         score += 35;
       }
-      if (score > bestScore) {
+      if (score > bestScore && score >= 140) {
         bestScore = score;
         best = btn;
       }
@@ -608,17 +675,25 @@
     var pdfLower = (expectedPdfName || '').toLowerCase();
     var composerText = composerRoot ? normText(composerRoot).toLowerCase() : '';
     var hasAttachmentChip = false;
+    var isUploading = false;
 
     if (composerRoot) {
-      var attNodes = queryAllDeep('[data-testid*="file"], [data-testid*="attachment"], [data-testid*="thumbnail"], button[aria-label*="Remove" i]', composerRoot).filter(isInViewport);
+      var attNodes = queryAllDeep(
+        '[data-testid*="file"], [data-testid*="attachment"], [data-testid*="thumbnail"], [data-testid*="document"], button[aria-label*="Remove" i]',
+        composerRoot
+      ).filter(isInViewport);
       if (attNodes.length > 0) {
         hasAttachmentChip = true;
+      }
+      var spinners = queryAllDeep('[role="progressbar"], [aria-busy="true"], .animate-spin, [class*="spinner"], [class*="loading"]', composerRoot).filter(isInViewport);
+      if (spinners.length > 0 || composerText.indexOf('uploading') !== -1 || composerText.indexOf('extracting') !== -1) {
+        isUploading = true;
       }
     }
     if (!hasAttachmentChip && pdfLower && composerText.indexOf(pdfLower.replace(/\.pdf$/i, '').slice(0, 14)) !== -1) {
       hasAttachmentChip = true;
     }
-    if (!hasAttachmentChip && composerText.indexOf('.pdf') !== -1) {
+    if (!hasAttachmentChip && (composerText.indexOf('.pdf') !== -1 || composerText.indexOf('pdf') !== -1)) {
       hasAttachmentChip = true;
     }
 
@@ -630,26 +705,41 @@
       hasInput: !!inputEl,
       promptLength: promptVal.length,
       hasAttachment: hasAttachmentChip,
+      isUploading: isUploading,
       hasSendButton: !!sendBtn,
-      sendEnabled: !!(sendBtn && !isButtonDisabled(sendBtn)),
-      isStreaming: isClaudeStreaming()
+      sendEnabled: !!(sendBtn && !isButtonDisabled(sendBtn) && !isUploading),
+      isStreaming: isClaudeStreaming(),
+      pathname: (window.location && window.location.pathname) || ''
     });
   }
 
-  function claudeTriggerFileUpload() {
+  function claudeTriggerFileUpload(skipDirectFileInput) {
     var inputEl = findClaudePromptInput();
     var composerRoot = findClaudeComposerRoot(inputEl);
 
-    // 1. Prefer triggering Claude's native hidden <input type="file"> directly (zero menu needed!)
-    var fileInputs = queryAllDeep('input[type="file"]', composerRoot);
-    if (fileInputs.length === 0) {
-      fileInputs = queryAllDeep('input[type="file"]');
-    }
-    for (var i = 0; i < fileInputs.length; i++) {
-      var fi = fileInputs[i];
-      if (!fi.disabled) {
+    // 1. Prefer triggering Claude's native hidden <input type="file"> that accepts PDFs (unless skipped for user-gesture menu retry)
+    if (!skipDirectFileInput) {
+      var fileInputs = queryAllDeep('input[type="file"]', composerRoot);
+      if (fileInputs.length === 0) {
+        fileInputs = queryAllDeep('input[type="file"]');
+      }
+      var bestFi = null;
+      for (var i = 0; i < fileInputs.length; i++) {
+        var fi = fileInputs[i];
+        if (fi.disabled) continue;
+        var acc = (fi.getAttribute('accept') || '').toLowerCase();
+        // Skip image-only inputs when uploading PDFs
+        if (acc && acc.indexOf('image/') !== -1 && acc.indexOf('pdf') === -1 && acc.indexOf('*/*') === -1 && acc.indexOf('application/') === -1) {
+          continue;
+        }
+        bestFi = fi;
+        if (!acc || acc.indexOf('pdf') !== -1 || acc.indexOf('*/*') !== -1) {
+          break;
+        }
+      }
+      if (bestFi) {
         try {
-          fi.click();
+          bestFi.click();
           return JSON.stringify({ ok: true, clickedFileInputDirectly: true });
         } catch (e) {}
       }
@@ -660,7 +750,7 @@
       return JSON.stringify({ ok: true, menuAlreadyOpen: true });
     }
 
-    // 3. Otherwise click Claude's + / Attach button
+    // 3. Otherwise click Claude's '+' Attach button (and return coords for native touch fallback)
     var attachBtn = findClaudeAttachButton(composerRoot);
     if (attachBtn) {
       var res = simulateSingleClick(attachBtn);
@@ -691,9 +781,13 @@
       });
     }
     var fileInputs = queryAllDeep('input[type="file"]');
-    if (fileInputs.length > 0) {
+    for (var i = fileInputs.length - 1; i >= 0; i--) {
+      var fi = fileInputs[i];
+      if (fi.disabled) continue;
+      var acc = (fi.getAttribute('accept') || '').toLowerCase();
+      if (acc && acc.indexOf('image/') !== -1 && acc.indexOf('pdf') === -1 && acc.indexOf('*/*') === -1) continue;
       try {
-        fileInputs[fileInputs.length - 1].click();
+        fi.click();
         return JSON.stringify({ ok: true, clickedFileInputDirectly: true });
       } catch (e) {}
     }

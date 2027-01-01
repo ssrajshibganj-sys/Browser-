@@ -648,7 +648,6 @@ fun BrowserScreen(
             onPickPdf = { botPdfPickerLauncher.launch(arrayOf("application/pdf")) },
             onClearPdf = { botManager.clearSelectedPdf() },
             onClaudePromptScriptChange = { botManager.updateClaudePromptScript(it) },
-            onStartPdfAutomation = { botManager.startPdfFullAutomation(webViewManager) },
             onOpenClaudeTab = { botManager.openOrFocusClaudeTab(webViewManager) },
             onOpenAiStudioTab = { botManager.openOrFocusAiStudioTab(webViewManager) },
             onOpenGeminiTab = { botManager.openOrFocusGeminiTab(webViewManager) },
@@ -656,8 +655,7 @@ fun BrowserScreen(
             onArenaMainPromptChange = { botManager.updateArenaMainPrompt(it) },
             onArenaAutoSendChange = { botManager.updateArenaAutoSend(it) },
             onRunArenaWithLastOutput = { botManager.runArenaStageWithLastOutput(webViewManager) },
-            onStartAutoWatch = { botManager.startAutoWatchClaudeAndRun(webViewManager) },
-            onCopyAndRunNow = { botManager.copyFromClaudeAndRunNow(webViewManager) },
+            onRunFullBot = { botManager.runFullBot(webViewManager) },
             onRunWithCustomScript = { script ->
                 botManager.runAiStudioWithScript(webViewManager, script)
             },
