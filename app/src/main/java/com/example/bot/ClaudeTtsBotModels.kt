@@ -1,20 +1,20 @@
 package com.example.bot
 
-const val TOTAL_BOT_STEPS = 24
+const val TOTAL_BOT_STEPS = 25
 
 /**
  * Sequential workflow stages for the full 4-tab Flowra Automation Bot:
- * PDF Folder + Claude Script -> Claude (auto-upload PDF, paste prompt, tap send arrow, copy reply)
+ * PDF Folder + Claude Script -> Claude (auto-upload PDF, paste prompt, tap send arrow, copy reply & note page numbers)
  * -> Google AI Studio (Gemini 3.8 Flash TTS, Algenib, Friendly, Pause & Download WAV)
  * -> Google Gemini ("Srt file", auto-upload WAV, "Do same as before", open & copy SRT/JSON)
- * -> Arena.ai (New Chat, Code </> + claude-sonnet-5.6, paste SRT/JSON + Main Prompt).
+ * -> Arena.ai (New Chat, Code </> + claude-sonnet-5.6, paste SRT/JSON + Main Prompt, upload sliced PDF pages & Send).
  */
 enum class BotStep(val stepNumber: Int, val label: String) {
     IDLE(0, "Ready"),
     UPLOADING_PDF_TO_CLAUDE(1, "Uploading PDF to Claude"),
     SENDING_CLAUDE_PROMPT(2, "Pasting script & sending to Claude"),
     WATCHING_CLAUDE(3, "Waiting for Claude script reply"),
-    COPYING_SCRIPT(3, "Copying script from Claude"),
+    COPYING_SCRIPT(3, "Copying script & page numbers"),
     SWITCHING_TO_AI_STUDIO(4, "Switching to AI Studio tab"),
     OPENING_RUN_SETTINGS(5, "Opening Run settings"),
     OPENING_MODEL_SELECTION(6, "Opening Model selection"),
@@ -36,8 +36,9 @@ enum class BotStep(val stepNumber: Int, val label: String) {
     OPENING_ARENA_NEW_CHAT(21, "Opening New Chat in Arena.ai"),
     SELECTING_ARENA_MODEL(22, "Selecting claude-sonnet-5.6 (Code)"),
     PASTING_ARENA_PROMPT(23, "Pasting SRT/JSON + Main Prompt"),
-    SENDING_ARENA_PROMPT(24, "Sending prompt in Arena.ai"),
-    COMPLETED_VIDEO_1(24, "Complete! Claude -> AI Studio -> Gemini -> Arena done"),
+    UPLOADING_ARENA_PDF_PAGES(24, "Uploading sliced PDF pages to Arena.ai"),
+    SENDING_ARENA_PROMPT(25, "Sending prompt in Arena.ai"),
+    COMPLETED_VIDEO_1(25, "Complete! Claude -> AI Studio -> Gemini -> Arena done"),
     ERROR(0, "Stopped with error")
 }
 
@@ -52,7 +53,7 @@ data class ClaudeTtsBotState(
     val isRunning: Boolean = false,
     val isWatchingClaude: Boolean = false,
     val currentStep: BotStep = BotStep.IDLE,
-    val statusMessage: String = "Upload a PDF in PDF Folder & start automation, or watch Claude.",
+    val statusMessage: String = "Upload a PDF in PDF Folder & tap Run Full Bot.",
     val targetModelName: String = "Gemini 3.8 Flash TTS",
     val targetModelId: String = "gemini-3.8-flash-tts",
     val targetVoiceName: String = "Algenib",
@@ -67,6 +68,8 @@ data class ClaudeTtsBotState(
     val claudePromptScript: String = "",
     val arenaMainPrompt: String = "",
     val arenaAutoSend: Boolean = true,
+    val detectedVideoPagesSpec: String = "",
+    val lastSlicedPdfName: String = "",
     val claudeTabId: Int? = null,
     val aiStudioTabId: Int? = null,
     val geminiTabId: Int? = null,

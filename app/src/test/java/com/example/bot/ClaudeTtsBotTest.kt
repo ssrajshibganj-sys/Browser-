@@ -95,6 +95,22 @@ class ClaudeTtsBotTest {
         bot.clearSelectedPdf()
         assertFalse(bot.state.value.hasSelectedPdf)
 
+        // Verify English & Bengali page-number detection from Claude scripts
+        val multiVideoClaude = """
+            Video 1 (Pages 1-4): Introduction to Mechanics
+            Video 2 (Pages 5, 7-9): Laws of Motion
+        """.trimIndent()
+        assertEquals(listOf(1, 2, 3, 4), BotPdfPageHelper.extractPagesFromClaudeResponse(multiVideoClaude, videoNumber = 1))
+        assertEquals(listOf(5, 7, 8, 9), BotPdfPageHelper.extractPagesFromClaudeResponse(multiVideoClaude, videoNumber = 2))
+        val banglaClaude = "ভিডিও ১ — পৃষ্ঠা নম্বর: ২ থেকে ৫, ৮\nভাবো তো, তুমি সাইকেল চালাচ্ছো..."
+        assertEquals(listOf(2, 3, 4, 5, 8), BotPdfPageHelper.extractPagesFromClaudeResponse(banglaClaude, videoNumber = 1))
+        assertEquals("2-5, 8", BotPdfPageHelper.formatPageList(listOf(8, 2, 3, 4, 5, 3)))
+
+        bot.captureVideoPagesFromClaudeText(multiVideoClaude)
+        assertEquals("1-4", bot.state.value.detectedVideoPagesSpec)
+        bot.updateDetectedVideoPagesSpec("2-3, 6")
+        assertEquals("2-3, 6", bot.state.value.detectedVideoPagesSpec)
+
         bot.resetBot()
         webViewManager.closeAllTabsAndResetToStartPage()
     }
@@ -111,6 +127,7 @@ class ClaudeTtsBotTest {
         composeRule.onNodeWithTag("claude_script_prompt_input").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("arena_main_prompt_section").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("arena_main_prompt_input").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("arena_video_pages_input").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("bot_run_full_button").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("gemini_json_output_section").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("close_bot_sheet_button").performClick()

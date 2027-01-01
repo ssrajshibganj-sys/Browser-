@@ -85,7 +85,7 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
         const val AI_STUDIO_DEFAULT_URL = "https://aistudio.google.com/prompts/new_chat"
         const val GEMINI_DEFAULT_URL = "https://gemini.google.com/app"
         const val ARENA_DEFAULT_URL = "https://arena.ai"
-        private const val BOT_JS_VERSION = 7
+        private const val BOT_JS_VERSION = 8
         private const val BOT_PREFS_NAME = "flowra_bot_prefs"
         private const val KEY_CLAUDE_PROMPT_SCRIPT = "claude_prompt_script"
         private const val KEY_ARENA_MAIN_PROMPT = "arena_main_prompt"
@@ -306,6 +306,23 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
         _state.update { it.copy(arenaAutoSend = enabled) }
     }
 
+    fun updateDetectedVideoPagesSpec(spec: String) {
+        _state.update { it.copy(detectedVideoPagesSpec = spec) }
+    }
+
+    internal fun captureVideoPagesFromClaudeText(fullMessageText: String, fallbackScript: String = "") {
+        val videoNum = _state.value.videoNumber
+        val detected = BotPdfPageHelper.extractPagesFromClaudeResponse(fullMessageText, videoNum)
+            .ifEmpty { BotPdfPageHelper.extractPagesFromClaudeResponse(fallbackScript, videoNum) }
+        if (detected.isNotEmpty()) {
+            val formatted = BotPdfPageHelper.formatPageList(detected)
+            _state.update { it.copy(detectedVideoPagesSpec = formatted) }
+            appendLog("Noted PDF pages for Video $videoNum from Claude: $formatted (${detected.size} page${if (detected.size == 1) "" else "s"})")
+        } else {
+            appendLog("No explicit PDF page numbers detected in Claude response for Video $videoNum.")
+        }
+    }
+
     fun runArenaStageWithLastOutput(webViewManager: WebViewManager) {
         val srtText = _state.value.geminiOutputText.trim()
         val title = _state.value.geminiOutputTitle.ifBlank { "WORD_TIMING.json" }
@@ -403,7 +420,9 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                 val isStreaming = snapshot?.optBoolean("isStreaming", false) == true
                 if (hasResponse && !isStreaming) {
                     val script = snapshot?.optString("fullScript", "")?.trim().orEmpty()
+                    val fullMsg = snapshot?.optString("fullMessageText", "")?.trim().orEmpty()
                     if (script.length >= 20) {
+                        captureVideoPagesFromClaudeText(fullMsg, script)
                         executeFullAutomationPipeline(webViewManager, script)
                         return@launch
                     }
@@ -702,6 +721,8 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                             stableTicks = 1
                         }
                         if (stableTicks >= 2) {
+                            val fullMsg = snapshot.optString("fullMessageText", "").trim()
+                            captureVideoPagesFromClaudeText(fullMsg, script)
                             appendLog("Claude finished generating script (${script.length} chars)! Starting AI Studio -> Gemini -> Arena...")
                             executeFullAutomationPipeline(webViewManager, script)
                             return@launch
@@ -787,6 +808,8 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                             stableTicks = 1
                         }
                         if (stableTicks >= 2) {
+                            val fullMsg = snapshot.optString("fullMessageText", "").trim()
+                            captureVideoPagesFromClaudeText(fullMsg, script)
                             appendLog("Claude finished generating script (${script.length} chars).")
                             executeFullAutomationPipeline(webViewManager, script)
                             return@launch
@@ -794,7 +817,7 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                     }
                 }
 
-                failBot("Timed out waiting for Claude response. Tap 'Copy Claude Script & Run Now' once ready.")
+                failBot("Timed out waiting for Claude response. Tap 'Run Full Bot' once ready.")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -841,11 +864,13 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                 }
 
                 val extractedScript = snapshot?.optString("fullScript", "")?.trim().orEmpty()
+                val fullMsg = snapshot?.optString("fullMessageText", "")?.trim().orEmpty()
                 if (extractedScript.length < 15) {
                     failBot("No script response found on the Claude tab yet. Make sure Claude has replied.")
                     return@launch
                 }
 
+                captureVideoPagesFromClaudeText(fullMsg, extractedScript)
                 executeFullAutomationPipeline(webViewManager, extractedScript)
             } catch (e: CancellationException) {
                 throw e
@@ -864,6 +889,9 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
         activeJob?.cancel()
         activeJob = botScope.launch {
             try {
+                if (_state.value.detectedVideoPagesSpec.isBlank()) {
+                    captureVideoPagesFromClaudeText(clean, clean)
+                }
                 executeFullAutomationPipeline(webViewManager, clean)
             } catch (e: CancellationException) {
                 throw e
@@ -1938,15 +1966,135 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
         appendLog("Pasted $outputTitle + Main Prompt (${combinedArenaText.length} chars) into Arena.ai!")
         delay(500L)
 
-        // Step 24: Optionally tap Send in Arena.ai if Auto-send is enabled
+        // Step 24: Slice exact Video PDF pages noted from Claude and upload them via Arena.ai's bottom-left (+) button!
+        var uploadedSlicedPdfSummary = ""
+        val currentState = _state.value
+        val requestedPages = BotPdfPageHelper.parsePageSpec(currentState.detectedVideoPagesSpec)
+        if (currentState.hasSelectedPdf && requestedPages.isNotEmpty()) {
+            val pagesLabel = BotPdfPageHelper.formatPageList(requestedPages)
+            updateStep(
+                BotStep.UPLOADING_ARENA_PDF_PAGES,
+                "Extracting PDF pages ($pagesLabel) for Video ${currentState.videoNumber}..."
+            )
+            appendLog("Slicing PDF pages ($pagesLabel) from ${currentState.selectedPdfName} for Arena.ai...")
+
+            val sourcePdfUri = try {
+                Uri.parse(currentState.selectedPdfUri)
+            } catch (_: Exception) {
+                null
+            }
+
+            if (sourcePdfUri == null) {
+                failBot("Selected PDF URI is invalid. Please re-select the PDF in PDF Folder.")
+                return
+            }
+
+            val sliced = BotPdfPageHelper.extractPagesToTempPdf(
+                context = appContext,
+                sourcePdfUri = sourcePdfUri,
+                requestedPages = requestedPages,
+                videoNumber = currentState.videoNumber
+            )
+
+            if (sliced == null) {
+                appendLog(
+                    "Could not extract pages ($pagesLabel) from ${currentState.selectedPdfName} (pages may be out of range); continuing without PDF slice.",
+                    isError = false
+                )
+            } else {
+                val includedLabel = BotPdfPageHelper.formatPageList(sliced.includedPages)
+                _state.update { it.copy(lastSlicedPdfName = sliced.displayName) }
+                appendLog(
+                    "Created sliced PDF '${sliced.displayName}' (pages $includedLabel of ${sliced.totalSourcePages}, ${(sliced.sizeBytes / 1024L).coerceAtLeast(1L)} KB). Uploading via Arena.ai + button..."
+                )
+                updateStep(
+                    BotStep.UPLOADING_ARENA_PDF_PAGES,
+                    "Uploading pages $includedLabel (${sliced.displayName}) to Arena.ai..."
+                )
+
+                armPendingAutoUploadUri(sliced.contentUri)
+                var arenaPdfAttached = false
+                try {
+                    for (attempt in 0 until 7) {
+                        if (pendingAutoUploadUriRef.get() == null) {
+                            arenaPdfAttached = true
+                            break
+                        }
+                        ensureBotScriptInjected(arenaWebView)
+                        val skipDirect = attempt >= 1
+                        val trigRes = evalBotJson(arenaWebView, "window.__FlowraTtsBot.arenaTriggerFileUpload($skipDirect)")
+                        delay(650L)
+                        if (pendingAutoUploadUriRef.get() == null) {
+                            arenaPdfAttached = true
+                            break
+                        }
+                        if (trigRes != null && trigRes.optBoolean("clickedPlusButton", false) && trigRes.optDouble("x", 0.0) > 0.0) {
+                            performNativeWebViewTap(arenaWebView, trigRes)
+                            delay(650L)
+                        }
+                        if (pendingAutoUploadUriRef.get() == null) {
+                            arenaPdfAttached = true
+                            break
+                        }
+                        val menuRes = evalBotJson(arenaWebView, "window.__FlowraTtsBot.arenaClickUploadMenuOption()")
+                        delay(700L)
+                        if (pendingAutoUploadUriRef.get() == null) {
+                            arenaPdfAttached = true
+                            break
+                        }
+                        if (menuRes != null && menuRes.optDouble("x", 0.0) > 0.0) {
+                            appendLog("Retrying Arena.ai upload option with native touch tap...")
+                            performNativeWebViewTap(arenaWebView, menuRes)
+                            delay(850L)
+                            if (pendingAutoUploadUriRef.get() == null) {
+                                arenaPdfAttached = true
+                                break
+                            }
+                        }
+                        delay(500L)
+                    }
+                } finally {
+                    if (!arenaPdfAttached) {
+                        pendingAutoUploadUriRef.set(null)
+                    }
+                }
+
+                if (!arenaPdfAttached) {
+                    failBot("Extracted pages $includedLabel (${sliced.displayName}), but could not attach them via Arena.ai's + button.")
+                    return
+                }
+
+                appendLog("Attached '${sliced.displayName}' to Arena.ai! Waiting for upload to finish...")
+                val quotedSlicedName = JSONObject.quote(sliced.displayName)
+                for (attTick in 0 until 35) {
+                    delay(800L)
+                    val attSt = evalBotJson(arenaWebView, "window.__FlowraTtsBot.arenaInspectAttachment($quotedSlicedName)")
+                    val hasAtt = attSt?.optBoolean("hasAttachment", false) == true
+                    val isUploading = attSt?.optBoolean("isUploading", false) == true
+                    if (hasAtt && !isUploading) {
+                        break
+                    }
+                    if (!isUploading && attTick >= 4) {
+                        break
+                    }
+                }
+                delay(700L)
+                uploadedSlicedPdfSummary = " + PDF pages ($includedLabel)"
+                appendLog("Sliced PDF pages ($includedLabel) uploaded cleanly to Arena.ai!")
+            }
+        } else if (currentState.hasSelectedPdf) {
+            appendLog("No PDF page numbers noted for this video; skipping sliced PDF upload to Arena.ai.")
+        }
+
+        // Step 25: Tap Send in Arena.ai once pasting & sliced PDF upload are complete
         var arenaSent = false
         if (_state.value.arenaAutoSend) {
-            updateStep(BotStep.SENDING_ARENA_PROMPT, "Sending prompt on Arena.ai...")
-            for (attempt in 0 until 6) {
+            updateStep(BotStep.SENDING_ARENA_PROMPT, "Sending prompt$uploadedSlicedPdfSummary on Arena.ai...")
+            for (attempt in 0 until 15) {
                 ensureBotScriptInjected(arenaWebView)
                 val sendRes = evalBotJson(arenaWebView, "window.__FlowraTtsBot.arenaClickSendButton()")
                 if (sendRes?.optBoolean("ok", false) == true) {
-                    delay(700L)
+                    delay(800L)
                     val postSt = evalBotJson(arenaWebView, "window.__FlowraTtsBot.arenaInspectState($safeModel)")
                     if (postSt?.optBoolean("isNewChat", true) == false || (postSt?.optInt("promptLength", 1) ?: 1) == 0) {
                         arenaSent = true
@@ -1954,19 +2102,22 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                     }
                     if (sendRes.optDouble("x", 0.0) > 0.0) {
                         performNativeWebViewTap(arenaWebView, sendRes)
-                        delay(700L)
-                        arenaSent = true
-                        break
+                        delay(800L)
+                        val postNative = evalBotJson(arenaWebView, "window.__FlowraTtsBot.arenaInspectState($safeModel)")
+                        if (postNative?.optBoolean("isNewChat", true) == false || (postNative?.optInt("promptLength", 1) ?: 1) == 0) {
+                            arenaSent = true
+                            break
+                        }
                     }
                 }
-                delay(600L)
+                delay(900L)
             }
         }
 
         val finalSummary = if (arenaSent) {
-            "All done! $outputTitle + Main Prompt sent to $targetModel (Code) on Arena.ai."
+            "All done! $outputTitle + Main Prompt$uploadedSlicedPdfSummary sent to $targetModel (Code) on Arena.ai."
         } else {
-            "All done! $outputTitle + Main Prompt pasted into $targetModel (Code) on Arena.ai."
+            "All done! $outputTitle + Main Prompt$uploadedSlicedPdfSummary ready in $targetModel (Code) on Arena.ai."
         }
         appendLog(finalSummary)
 

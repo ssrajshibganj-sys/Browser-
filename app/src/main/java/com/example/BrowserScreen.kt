@@ -653,6 +653,7 @@ fun BrowserScreen(
             onOpenGeminiTab = { botManager.openOrFocusGeminiTab(webViewManager) },
             onOpenArenaTab = { botManager.openOrFocusArenaTab(webViewManager) },
             onArenaMainPromptChange = { botManager.updateArenaMainPrompt(it) },
+            onDetectedVideoPagesSpecChange = { botManager.updateDetectedVideoPagesSpec(it) },
             onArenaAutoSendChange = { botManager.updateArenaAutoSend(it) },
             onRunArenaWithLastOutput = { botManager.runArenaStageWithLastOutput(webViewManager) },
             onRunFullBot = { botManager.runFullBot(webViewManager) },

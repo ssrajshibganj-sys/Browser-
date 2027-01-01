@@ -102,7 +102,7 @@ private val FULL_PIPELINE_STEPS = listOf(
     PipelineStepDisplay(17, 18, "9. Upload WAV & 'Do same as before'", "Auto-uploads audio, sends prompt & waits for SRT/JSON"),
     PipelineStepDisplay(19, 19, "10. Open & Copy full SRT/JSON", "Opens WORD_TIMING/SRT & saves it in Bot section below"),
     PipelineStepDisplay(20, 22, "11. Arena.ai -> New Chat + claude-sonnet-5.6", "Opens fresh New Chat & selects </> Code + claude-sonnet-5.6"),
-    PipelineStepDisplay(23, 24, "12. Paste SRT/JSON + Main Prompt", "Pastes copied SRT/JSON followed by your Main Prompt in Arena.ai")
+    PipelineStepDisplay(23, 25, "12. Paste SRT/JSON + Main Prompt + PDF Pages", "Pastes SRT/JSON + Main Prompt, slices video pages from PDF & sends")
 )
 
 private const val BOT_HUD_PREFS = "flowra_bot_hud_prefs"
@@ -285,6 +285,7 @@ fun ClaudeTtsBotSheet(
     onOpenGeminiTab: () -> Unit,
     onOpenArenaTab: () -> Unit,
     onArenaMainPromptChange: (String) -> Unit,
+    onDetectedVideoPagesSpecChange: (String) -> Unit,
     onArenaAutoSendChange: (Boolean) -> Unit,
     onRunArenaWithLastOutput: () -> Unit,
     onRunFullBot: () -> Unit,
@@ -343,7 +344,7 @@ fun ClaudeTtsBotSheet(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "Video ${state.videoNumber} · ${state.targetVoiceName} · ${state.arenaTargetModel} · v7",
+                            text = "Video ${state.videoNumber} · ${state.targetVoiceName} · ${state.arenaTargetModel} · v8",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -653,6 +654,33 @@ fun ClaudeTtsBotSheet(
                                     .fillMaxWidth()
                                     .testTag("arena_main_prompt_input")
                             )
+
+                            // Auto-detected PDF pages from Claude script (sliced & uploaded via Arena.ai '+' before Send)
+                            Text(
+                                text = "PDF Pages for Arena.ai (Auto-noted from Claude)",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold)
+                            )
+                            OutlinedTextField(
+                                value = state.detectedVideoPagesSpec,
+                                onValueChange = onDetectedVideoPagesSpecChange,
+                                enabled = !state.isBusy,
+                                singleLine = true,
+                                placeholder = {
+                                    Text("Auto-detected from Claude script (e.g. 1-4 or 2, 5-7)")
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("arena_video_pages_input")
+                            )
+                            if (state.lastSlicedPdfName.isNotBlank()) {
+                                Text(
+                                    text = "Last sliced PDF: ${state.lastSlicedPdfName}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = ChromeEmeraldShield,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
 
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
