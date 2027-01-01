@@ -1,5 +1,5 @@
 (function () {
-  var BOT_VERSION = 2;
+  var BOT_VERSION = 3;
   if (window.__FlowraTtsBot && window.__FlowraTtsBot.__version === BOT_VERSION) {
     return;
   }
@@ -59,7 +59,7 @@
     }
     var rect = el.getBoundingClientRect();
     if (rect.width <= 2 || rect.height <= 2) return false;
-    if (rect.bottom < 0 || rect.top > window.innerHeight + 600) return false;
+    if (rect.bottom < 0 || rect.top > window.innerHeight + 800) return false;
     return true;
   }
 
@@ -94,11 +94,6 @@
     };
   }
 
-  /**
-   * Dispatches a SINGLE clean pointer/mouse click sequence without firing
-   * duplicate click events (previously dispatchEvent('click') + el.click()
-   * caused toggle buttons like Run Settings to open and immediately close!).
-   */
   function simulateSingleClick(el, coordTargetEl, xRatio, yRatio) {
     if (!el) return { clicked: false, x: 0, y: 0, vw: window.innerWidth || 1, vh: window.innerHeight || 1 };
     var targetForCoords = coordTargetEl || el;
@@ -131,7 +126,6 @@
       }
       el.dispatchEvent(new MouseEvent('mouseup', opts));
 
-      // Fire click EXACTLY ONCE
       if (typeof el.click === 'function') {
         el.click();
       } else {
@@ -186,6 +180,18 @@
     return el;
   }
 
+  function isElementTopmostAt(el, cx, cy) {
+    try {
+      if (typeof document.elementsFromPoint !== 'function') return true;
+      var stack = document.elementsFromPoint(cx, cy);
+      if (!stack || stack.length === 0) return true;
+      var top = stack[0];
+      return top === el || el.contains(top) || top.contains(el);
+    } catch (e) {
+      return true;
+    }
+  }
+
   function parseRgb(colorStr) {
     if (!colorStr) return null;
     var m = colorStr.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
@@ -197,6 +203,16 @@
     var rgb = parseRgb(colorStr);
     if (!rgb) return false;
     return rgb.b >= 135 && rgb.b - rgb.r >= 25;
+  }
+
+  function isButtonDisabled(btn) {
+    if (!btn) return true;
+    return (
+      !!btn.disabled ||
+      btn.getAttribute('aria-disabled') === 'true' ||
+      btn.classList.contains('disabled') ||
+      btn.classList.contains('mat-mdc-button-disabled')
+    );
   }
 
   function setNativeInputValue(inputEl, text) {
@@ -245,14 +261,12 @@
         selection.removeAllRanges();
         selection.addRange(range);
 
-        // 1. Try native execCommand('insertText') which fires real beforeinput/input for Angular/ProseMirror/CodeMirror
         var inserted = false;
         try {
           document.execCommand('selectAll', false, null);
           inserted = document.execCommand('insertText', false, text);
         } catch (e) {}
 
-        // 2. Try synthetic ClipboardEvent('paste') if execCommand did not populate text
         if (!inserted || normText(inputEl).length < Math.min(8, text.length)) {
           try {
             if (typeof DataTransfer !== 'undefined' && typeof ClipboardEvent !== 'undefined') {
@@ -269,7 +283,6 @@
           } catch (e) {}
         }
 
-        // 3. Fallback direct textContent + InputEvent
         if (normText(inputEl).length < Math.min(8, text.length)) {
           inputEl.textContent = text;
         }
@@ -389,7 +402,7 @@
   }
 
   // ===========================================================================
-  // PART 2: GOOGLE AI STUDIO -> GEMINI 3.8 FLASH TTS AUTOMATION (v2)
+  // PART 2: GOOGLE AI STUDIO -> GEMINI 3.8 FLASH TTS + ALGENIB + FRIENDLY + PAUSE + DOWNLOAD
   // ===========================================================================
 
   function findSpeechTextBox() {
@@ -416,7 +429,6 @@
       }
     }
 
-    // Check if Speech Dialog Editor markers are visible on screen ("Add speech block", "Speaker 1", "+ Expression")
     var bodyTxt = normText(document.body).toLowerCase();
     var inSpeechEditor =
       bodyTxt.indexOf('add speech block') !== -1 ||
@@ -428,7 +440,7 @@
       for (var j = 0; j < inputs.length; j++) {
         var candidate = inputs[j];
         var ph2 = (candidate.getAttribute('placeholder') || candidate.getAttribute('aria-label') || '').toLowerCase();
-        if (ph2.indexOf('search') !== -1) continue;
+        if (ph2.indexOf('search') !== -1 || ph2.indexOf('voice style') !== -1) continue;
         var rect = candidate.getBoundingClientRect();
         if (rect.top > 90 && rect.width > 120 && rect.height >= 28) {
           var score = rect.width + rect.height;
@@ -479,6 +491,18 @@
     return false;
   }
 
+  function isSpeakerSettingsOpen() {
+    var headings = queryAllDeep('h1, h2, h3, h4, div, span').filter(isInViewport);
+    for (var i = 0; i < headings.length; i++) {
+      var t = normText(headings[i]).toLowerCase();
+      if (t === 'speaker settings') {
+        var r = headings[i].getBoundingClientRect();
+        if (r.top < 160) return true;
+      }
+    }
+    return false;
+  }
+
   function findRunSettingsHeading() {
     var nodes = queryAllDeep('h1, h2, h3, h4, div, span, p').filter(isInViewport);
     for (var i = 0; i < nodes.length; i++) {
@@ -518,9 +542,10 @@
     var isAiStudio = host.indexOf('aistudio.google.com') !== -1;
     var screen = 'UNKNOWN';
 
-    // Check overlays FIRST in visual z-order (Model selection -> Run settings -> Editor -> Landing -> Playground)
     if (!isAiStudio) {
       screen = 'NOT_AI_STUDIO';
+    } else if (isSpeakerSettingsOpen()) {
+      screen = 'SPEAKER_SETTINGS';
     } else if (isModelSelectionOpen()) {
       screen = 'MODEL_SELECTION';
     } else if (isRunSettingsOpen()) {
@@ -542,9 +567,6 @@
     });
   }
 
-  // ---------------------------------------------------------------------------
-  // STEP 3: Top-right Run settings sliders/tune icon on Playground header
-  // ---------------------------------------------------------------------------
   function aiStudioClickRunSettings() {
     if (isModelSelectionOpen()) {
       return JSON.stringify({ ok: true, alreadyAtModels: true });
@@ -559,10 +581,8 @@
     for (var i = 0; i < buttons.length; i++) {
       var btn = buttons[i];
       var rect = btn.getBoundingClientRect();
-      // Must be in the top AI Studio header bar
       if (rect.top < 0 || rect.top > 120 || rect.bottom > 140) continue;
       if (rect.width < 20 || rect.height < 20 || rect.width > 80 || rect.height > 80) continue;
-      // Must be on the right half of the header (never hamburger menu on the left)
       if (rect.left < window.innerWidth * 0.45) continue;
 
       var aria = (btn.getAttribute('aria-label') || '').toLowerCase();
@@ -571,7 +591,6 @@
       var html = (btn.innerHTML || '').toLowerCase();
       var combined = aria + ' ' + title + ' ' + text + ' ' + html;
 
-      // Exclude buttons we definitely do NOT want (+, menu, close, copy, compare, mute)
       if (
         aria.indexOf('create new') !== -1 ||
         aria.indexOf('new prompt') !== -1 ||
@@ -619,7 +638,6 @@
       ) {
         score += 80;
       }
-      // On mobile AI Studio Playground, the Run settings sliders button is ALWAYS the rightmost top-bar icon
       if (rect.right >= window.innerWidth - 72) {
         score += 65;
       }
@@ -656,21 +674,6 @@
     return JSON.stringify({ ok: false, reason: 'Run settings button not found in top bar' });
   }
 
-  // ---------------------------------------------------------------------------
-  // STEP 4: Top Model Selector Card inside Run settings drawer
-  // ---------------------------------------------------------------------------
-  function isElementTopmostAt(el, cx, cy) {
-    try {
-      if (typeof document.elementsFromPoint !== 'function') return true;
-      var stack = document.elementsFromPoint(cx, cy);
-      if (!stack || stack.length === 0) return true;
-      var top = stack[0];
-      return top === el || el.contains(top) || top.contains(el);
-    } catch (e) {
-      return true;
-    }
-  }
-
   function aiStudioClickModelSelectorCard() {
     if (isModelSelectionOpen()) {
       return JSON.stringify({ ok: true, alreadyOpen: true });
@@ -683,7 +686,6 @@
 
     var headerRect = headingEl.getBoundingClientRect();
 
-    // Find the Run settings drawer container by walking up from "Run settings" heading
     var drawerRoot = null;
     var cur = headingEl.parentElement || (headingEl.getRootNode && headingEl.getRootNode().host) || null;
     var depth = 0;
@@ -704,7 +706,6 @@
       drawerRoot = document;
     }
 
-    // Find "System instructions" inside the drawer to establish a strict bottom boundary
     var sysInstrTop = headerRect.bottom + 270;
     var drawerNodes = queryAllDeep('*', drawerRoot).filter(isInViewport);
     for (var k = 0; k < drawerNodes.length; k++) {
@@ -717,7 +718,6 @@
       }
     }
 
-    // Scan ONLY elements inside the drawer strictly between "Run settings" header and "System instructions"
     var best = null;
     var bestScore = -1;
 
@@ -725,15 +725,12 @@
       var el = drawerNodes[i];
       var rect = el.getBoundingClientRect();
 
-      // Strictly below the Run settings header bar and above System instructions
       if (rect.top < headerRect.bottom - 2) continue;
       if (rect.top > sysInstrTop - 10) continue;
       if (rect.bottom > sysInstrTop + 20) continue;
-      // Must be horizontally inside the drawer and card-sized
       if (rect.left < headerRect.left - 36) continue;
       if (rect.width < 130 || rect.height < 36 || rect.height > 260) continue;
 
-      // Ensure this element is actually visible on top (not behind the Run settings backdrop!)
       var testX = rect.left + rect.width * 0.45;
       var testY = rect.top + rect.height * 0.45;
       if (!isElementTopmostAt(el, testX, testY)) continue;
@@ -760,7 +757,6 @@
       try { cursor = window.getComputedStyle(el).cursor || ''; } catch (e) {}
 
       var score = 0;
-      // Model name or model slug pattern (e.g. gemini-4-hydrogen, gemini-2.5-pro, gemma-3, etc.)
       if (
         txt.indexOf('gemini') !== -1 ||
         txt.indexOf('gemma') !== -1 ||
@@ -793,11 +789,9 @@
       ) {
         score += 35;
       }
-      // Prefer the actual card height (approx 55..215px) rather than a tiny 1-line span or huge wrapper
       if (rect.height >= 55 && rect.height <= 215 && rect.width >= 180) {
         score += 30;
       }
-      // Slightly prefer elements closer to the top right under "Run settings"
       if (rect.top <= headerRect.bottom + 45) {
         score += 20;
       }
@@ -810,7 +804,6 @@
 
     if (best && bestScore > 0) {
       var clickTarget = findClickableAncestor(best, 260);
-      // Ensure clickTarget did not climb out to include System instructions
       if (normText(clickTarget).toLowerCase().indexOf('system instructions') !== -1) {
         clickTarget = best;
       }
@@ -826,7 +819,6 @@
       });
     }
 
-    // Ultimate geometric fallback: hit-test the card zone right below "Run settings" heading
     var fbX = Math.min(window.innerWidth - 40, headerRect.left + 110);
     var fbY = Math.min(sysInstrTop - 25, headerRect.bottom + 72);
     if (fbY > headerRect.bottom + 15 && typeof document.elementFromPoint === 'function') {
@@ -849,9 +841,6 @@
     return JSON.stringify({ ok: false, reason: 'Model selector card not found in Run settings drawer' });
   }
 
-  // ---------------------------------------------------------------------------
-  // STEP 5a: Select "Audio" category chip in Model selection (skip if already active)
-  // ---------------------------------------------------------------------------
   function findCategoryChipByName(nameLower) {
     var nodes = queryAllDeep('button, [role="button"], [role="tab"], mat-chip, mat-chip-option, div, span').filter(isInViewport);
     var best = null;
@@ -899,7 +888,6 @@
       } catch (e) {}
     }
 
-    // Compare borderColor against sibling category chips (e.g. Video / Images / Music)
     try {
       var audioBorder = window.getComputedStyle(chipEl).borderColor;
       var siblingNames = ['video', 'images', 'music', 'gemini'];
@@ -940,10 +928,8 @@
       if (!matchesExactTitle && !matchesContains) continue;
 
       var rect = el.getBoundingClientRect();
-      // Skip anything in the top search bar / modal title
       if (rect.top < 115) continue;
 
-      // Skip small action icons like copy/star buttons on the right
       var aria = (el.getAttribute('aria-label') || '').toLowerCase();
       if (aria.indexOf('copy') !== -1 || aria.indexOf('star') !== -1 || aria.indexOf('favorite') !== -1) {
         continue;
@@ -951,7 +937,6 @@
 
       var area = rect.width * rect.height;
       if (area < 120) continue;
-      // Strongly prefer the smallest exact title/id label so coordinates land safely on the left text, NOT on star/copy icons
       var weightedArea = matchesExactTitle ? area * 0.1 : area;
       if (weightedArea < bestLabelArea) {
         bestLabelArea = weightedArea;
@@ -962,7 +947,6 @@
     if (!bestLabel) return null;
 
     var cardEl = findClickableAncestor(bestLabel, 320);
-    // Make sure cardEl isn't one of the tiny right-side icon buttons
     if (cardEl && cardEl.getBoundingClientRect().width < 90) {
       cardEl = bestLabel;
     }
@@ -983,7 +967,6 @@
   function aiStudioSelectAudioCategory(targetName, targetId) {
     var audio = findCategoryChipByName('audio');
     if (!audio) {
-      // If Audio chip isn't found, check if target TTS model is already visible anyway
       if (findTtsModelTarget(targetName, targetId)) {
         return JSON.stringify({ ok: true, alreadySelected: true, modelAlreadyVisible: true });
       }
@@ -1014,13 +997,9 @@
     });
   }
 
-  // ---------------------------------------------------------------------------
-  // STEP 5b: Select Gemini 3.8 Flash TTS (gemini-3.8-flash-tts)
-  // ---------------------------------------------------------------------------
   function aiStudioSelectTtsModel(targetName, targetId) {
     var found = findTtsModelTarget(targetName, targetId);
     if (found) {
-      // Click card/label ONCE and return coordinates centered on the title text (away from star/copy icons!)
       var res = simulateSingleClick(found.cardEl, found.labelEl, 0.35, 0.5);
       return JSON.stringify({
         ok: res.clicked,
@@ -1033,7 +1012,6 @@
       });
     }
 
-    // Fallback: type model id into "Search for a model or agent" box so it filters immediately
     var searchInputs = queryAllDeep('input[placeholder*="Search for a model" i], input[aria-label*="Search for a model" i]').filter(isInViewport);
     if (searchInputs.length > 0) {
       var searchInput = searchInputs[0];
@@ -1052,9 +1030,6 @@
     return JSON.stringify({ ok: false, reason: 'Target TTS model card not visible yet' });
   }
 
-  // ---------------------------------------------------------------------------
-  // STEP 6: Tap "+ Create new dialog"
-  // ---------------------------------------------------------------------------
   function aiStudioClickCreateNewDialog() {
     if (findSpeechTextBox()) {
       return JSON.stringify({ ok: true, alreadyInEditor: true });
@@ -1074,7 +1049,309 @@
   }
 
   // ---------------------------------------------------------------------------
-  // STEP 7: Paste copied script into speech dialog box
+  // NEW STEP 7: Speaker 1 Voice -> "Algenib" (Speaker settings modal)
+  // ---------------------------------------------------------------------------
+  function findSpeaker1PillButton() {
+    var nodes = queryAllDeep('button, [role="button"], div, span').filter(isInViewport);
+    var best = null;
+    var bestArea = Infinity;
+    for (var i = 0; i < nodes.length; i++) {
+      var el = nodes[i];
+      var txt = normText(el).toLowerCase();
+      if (!txt || txt.length > 48) continue;
+      if (txt.indexOf('speaker 1') === 0 || txt.indexOf('speaker 1 -') !== -1) {
+        var rect = el.getBoundingClientRect();
+        if (rect.top >= 70 && rect.top <= 420 && rect.height >= 20 && rect.height <= 68 && rect.width >= 60 && rect.width <= 320) {
+          var area = rect.width * rect.height;
+          if (area < bestArea) {
+            bestArea = area;
+            best = el;
+          }
+        }
+      }
+    }
+    if (!best) return null;
+    return { target: findClickableAncestor(best, 76), labelEl: best, text: normText(best) };
+  }
+
+  function aiStudioIsVoiceActive(targetVoice) {
+    var vLower = (targetVoice || 'Algenib').toLowerCase();
+    var pill = findSpeaker1PillButton();
+    if (pill && pill.text.toLowerCase().indexOf(vLower) !== -1 && !isSpeakerSettingsOpen()) {
+      return JSON.stringify({ ok: true, voice: pill.text, speakerSettingsOpen: false });
+    }
+    return JSON.stringify({
+      ok: false,
+      voice: pill ? pill.text : '',
+      speakerSettingsOpen: isSpeakerSettingsOpen()
+    });
+  }
+
+  function aiStudioOpenSpeakerSettings(targetVoice) {
+    var vLower = (targetVoice || 'Algenib').toLowerCase();
+    if (isSpeakerSettingsOpen()) {
+      return JSON.stringify({ ok: true, alreadyOpen: true });
+    }
+    var pill = findSpeaker1PillButton();
+    if (!pill) {
+      return JSON.stringify({ ok: false, reason: 'Speaker 1 pill button not found' });
+    }
+    if (pill.text.toLowerCase().indexOf(vLower) !== -1) {
+      return JSON.stringify({ ok: true, alreadySelected: true, voice: pill.text });
+    }
+    var res = simulateSingleClick(pill.target, pill.labelEl);
+    return JSON.stringify({
+      ok: res.clicked,
+      x: res.x,
+      y: res.y,
+      vw: res.vw,
+      vh: res.vh,
+      matched: pill.text
+    });
+  }
+
+  function isVoiceSelectedInSpeakerSettings(vLower) {
+    var nodes = queryAllDeep('div, span, p').filter(isInViewport);
+    for (var i = 0; i < nodes.length; i++) {
+      var el = nodes[i];
+      var txt = normText(el).toLowerCase();
+      var rect = el.getBoundingClientRect();
+      if (rect.top >= 70 && rect.top <= 290 && txt.indexOf('current voice') !== -1 && txt.indexOf(vLower) !== -1) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function aiStudioPickVoiceInSpeakerSettings(targetVoice) {
+    var voiceName = targetVoice || 'Algenib';
+    var vLower = voiceName.toLowerCase();
+
+    if (!isSpeakerSettingsOpen()) {
+      var pill = findSpeaker1PillButton();
+      if (pill && pill.text.toLowerCase().indexOf(vLower) !== -1) {
+        return JSON.stringify({ ok: true, voiceSelected: true, alreadyClosed: true });
+      }
+      return JSON.stringify({ ok: false, reason: 'Speaker settings modal is not open' });
+    }
+
+    if (isVoiceSelectedInSpeakerSettings(vLower)) {
+      return JSON.stringify({ ok: true, voiceSelected: true });
+    }
+
+    // Search for the voice row in the list below the search bar (top > 240)
+    var nodes = queryAllDeep('button, [role="button"], [role="option"], li, div, span, p').filter(isVisible);
+    var bestRow = null;
+    var bestArea = Infinity;
+    for (var i = 0; i < nodes.length; i++) {
+      var el = nodes[i];
+      var tag = (el.tagName || '').toLowerCase();
+      if (tag === 'input' || tag === 'textarea') continue;
+      var rect = el.getBoundingClientRect();
+      if (rect.top < 260) continue; // Skip "Current voice" box and search box
+      var txt = normText(el).toLowerCase();
+      if (!txt || txt.length > 90) continue;
+      if (txt.indexOf('current voice') !== -1) continue;
+      if (txt === vLower || txt.indexOf(vLower + ' ') === 0 || (txt.indexOf(vLower) !== -1 && txt.indexOf('gravelly') !== -1)) {
+        var area = rect.width * rect.height;
+        if (area > 120 && area < bestArea) {
+          bestArea = area;
+          bestRow = el;
+        }
+      }
+    }
+
+    if (bestRow) {
+      var clickTarget = findClickableAncestor(bestRow, 120);
+      // Click safely on the LEFT side of the row (away from right-side Heart & Play icons!)
+      var res = simulateSingleClick(clickTarget, bestRow, 0.25, 0.5);
+      return JSON.stringify({
+        ok: res.clicked,
+        clickedRow: true,
+        x: res.x,
+        y: res.y,
+        vw: res.vw,
+        vh: res.vh,
+        matched: normText(bestRow).slice(0, 50)
+      });
+    }
+
+    // Type voiceName ("Algenib") into the Speaker settings search input
+    var inputs = queryAllDeep('input').filter(isInViewport);
+    for (var j = 0; j < inputs.length; j++) {
+      var inp = inputs[j];
+      var ir = inp.getBoundingClientRect();
+      if (ir.top >= 140 && ir.top <= 420 && ir.width >= 100) {
+        if ((inp.value || '').toLowerCase() !== vLower) {
+          simulateSingleClick(inp);
+          setNativeInputValue(inp, voiceName);
+          return JSON.stringify({
+            ok: false,
+            typedSearch: true,
+            reason: 'Typed ' + voiceName + ' in voice search box'
+          });
+        }
+      }
+    }
+
+    return JSON.stringify({ ok: false, reason: 'Voice row ' + voiceName + ' not visible yet' });
+  }
+
+  function aiStudioIsVoicePickedInModal(targetVoice) {
+    var vLower = (targetVoice || 'Algenib').toLowerCase();
+    if (!isSpeakerSettingsOpen()) {
+      var pill = findSpeaker1PillButton();
+      return JSON.stringify({ ok: !!(pill && pill.text.toLowerCase().indexOf(vLower) !== -1) });
+    }
+    return JSON.stringify({ ok: isVoiceSelectedInSpeakerSettings(vLower) });
+  }
+
+  function aiStudioCloseSpeakerSettings() {
+    if (!isSpeakerSettingsOpen()) {
+      return JSON.stringify({ ok: true, alreadyClosed: true });
+    }
+    var buttons = queryAllDeep('button, [role="button"]').filter(isInViewport);
+    var best = null;
+    var bestScore = 0;
+    for (var i = 0; i < buttons.length; i++) {
+      var btn = buttons[i];
+      var rect = btn.getBoundingClientRect();
+      if (rect.top > 150 || rect.left < window.innerWidth * 0.65) continue;
+      if (rect.width > 72 || rect.height > 72) continue;
+      var aria = (btn.getAttribute('aria-label') || '').toLowerCase();
+      var txt = normText(btn).toLowerCase();
+      var html = (btn.innerHTML || '').toLowerCase();
+      var score = 0;
+      if (aria.indexOf('close') !== -1 || txt === 'close' || txt === '✕' || txt === '×' || html.indexOf('close') !== -1) {
+        score += 120;
+      }
+      if (rect.right >= window.innerWidth - 70) {
+        score += 40;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        best = btn;
+      }
+    }
+    if (best) {
+      var res = simulateSingleClick(best);
+      return JSON.stringify({ ok: res.clicked, x: res.x, y: res.y, vw: res.vw, vh: res.vh });
+    }
+    return JSON.stringify({ ok: false, reason: 'Speaker settings close (X) button not found' });
+  }
+
+  // ---------------------------------------------------------------------------
+  // NEW STEP 8: Style -> "Friendly"
+  // ---------------------------------------------------------------------------
+  function isStyleDropdownOpen() {
+    var styleInputs = queryAllDeep('input[placeholder*="voice style" i], textarea[placeholder*="voice style" i]').filter(isInViewport);
+    if (styleInputs.length > 0) return true;
+    var nodes = queryAllDeep('div, span, button, [role="option"], [role="menuitem"]').filter(isInViewport);
+    var sawWhisper = false;
+    var sawFriendly = false;
+    for (var i = 0; i < nodes.length; i++) {
+      var t = normText(nodes[i]).toLowerCase();
+      if (t === 'whisper') sawWhisper = true;
+      if (t === 'friendly') sawFriendly = true;
+      if (sawWhisper && sawFriendly) return true;
+    }
+    return false;
+  }
+
+  function findStylePillButton(targetStyleLower) {
+    var pill = findSpeaker1PillButton();
+    var refTop = pill ? pill.labelEl.getBoundingClientRect().top : 140;
+    var nodes = queryAllDeep('button, [role="button"], div, span').filter(isInViewport);
+    var best = null;
+    var bestScore = 0;
+    for (var i = 0; i < nodes.length; i++) {
+      var el = nodes[i];
+      var rect = el.getBoundingClientRect();
+      if (rect.top < refTop - 40 || rect.top > refTop + 140) continue;
+      if (rect.height < 20 || rect.height > 66 || rect.width < 48 || rect.width > 220) continue;
+      var txt = normText(el).toLowerCase();
+      if (!txt || txt.length > 36) continue;
+      if (txt.indexOf('speaker 1') !== -1 || txt.indexOf('expression') !== -1) continue;
+      var score = 0;
+      if (txt === 'style' || txt.indexOf('style') === 0) score += 120;
+      if (txt === targetStyleLower || txt.indexOf(targetStyleLower) === 0) score += 110;
+      if (txt === 'whisper' || txt === 'narration' || txt === 'promote') score += 90;
+      var tag = (el.tagName || '').toLowerCase();
+      if (tag === 'button' || el.getAttribute('role') === 'button') score += 30;
+      if (score > bestScore) {
+        bestScore = score;
+        best = el;
+      }
+    }
+    if (!best) return null;
+    return { target: findClickableAncestor(best, 72), labelEl: best, text: normText(best) };
+  }
+
+  function aiStudioIsStyleActive(targetStyle) {
+    var sLower = (targetStyle || 'Friendly').toLowerCase();
+    if (isStyleDropdownOpen()) {
+      return JSON.stringify({ ok: false, dropdownOpen: true });
+    }
+    var pill = findStylePillButton(sLower);
+    var active = !!(pill && pill.text.toLowerCase().indexOf(sLower) !== -1);
+    return JSON.stringify({ ok: active, style: pill ? pill.text : '', dropdownOpen: false });
+  }
+
+  function aiStudioOpenStyleMenu(targetStyle) {
+    var sLower = (targetStyle || 'Friendly').toLowerCase();
+    if (isStyleDropdownOpen()) {
+      return JSON.stringify({ ok: true, alreadyOpen: true });
+    }
+    var pill = findStylePillButton(sLower);
+    if (!pill) {
+      return JSON.stringify({ ok: false, reason: 'Style button not found' });
+    }
+    if (pill.text.toLowerCase().indexOf(sLower) !== -1) {
+      return JSON.stringify({ ok: true, alreadySelected: true, style: pill.text });
+    }
+    var res = simulateSingleClick(pill.target, pill.labelEl);
+    return JSON.stringify({ ok: res.clicked, x: res.x, y: res.y, vw: res.vw, vh: res.vh, matched: pill.text });
+  }
+
+  function aiStudioPickStyleOption(targetStyle) {
+    var sLower = (targetStyle || 'Friendly').toLowerCase();
+    if (!isStyleDropdownOpen()) {
+      var pill = findStylePillButton(sLower);
+      if (pill && pill.text.toLowerCase().indexOf(sLower) !== -1) {
+        return JSON.stringify({ ok: true, alreadySelected: true });
+      }
+      return JSON.stringify({ ok: false, reason: 'Style dropdown is not open' });
+    }
+
+    var nodes = queryAllDeep('button, [role="option"], [role="menuitem"], li, div, span').filter(isInViewport);
+    var best = null;
+    var bestArea = Infinity;
+    for (var i = 0; i < nodes.length; i++) {
+      var el = nodes[i];
+      var tag = (el.tagName || '').toLowerCase();
+      if (tag === 'input' || tag === 'textarea') continue;
+      var txt = normText(el).toLowerCase();
+      if (!txt || txt.length > 110) continue;
+      if (txt === sLower || txt.indexOf(sLower + ' ') === 0) {
+        var rect = el.getBoundingClientRect();
+        if (rect.top < 160) continue; // Skip top pill
+        var area = rect.width * rect.height;
+        if (area > 120 && area < bestArea) {
+          bestArea = area;
+          best = el;
+        }
+      }
+    }
+    if (best) {
+      var clickTarget = findClickableAncestor(best, 110);
+      var res = simulateSingleClick(clickTarget, best);
+      return JSON.stringify({ ok: res.clicked, x: res.x, y: res.y, vw: res.vw, vh: res.vh, matched: normText(best).slice(0, 50) });
+    }
+    return JSON.stringify({ ok: false, reason: 'Style option ' + targetStyle + ' not found' });
+  }
+
+  // ---------------------------------------------------------------------------
+  // STEP 9 & 10: Paste script + Run button
   // ---------------------------------------------------------------------------
   function findRunButtonInfo() {
     var buttons = queryAllDeep('button, [role="button"]').filter(isInViewport);
@@ -1100,16 +1377,6 @@
       }
     }
     return best;
-  }
-
-  function isButtonDisabled(btn) {
-    if (!btn) return true;
-    return (
-      !!btn.disabled ||
-      btn.getAttribute('aria-disabled') === 'true' ||
-      btn.classList.contains('disabled') ||
-      btn.classList.contains('mat-mdc-button-disabled')
-    );
   }
 
   function aiStudioPasteScript(scriptText) {
@@ -1159,9 +1426,6 @@
     });
   }
 
-  // ---------------------------------------------------------------------------
-  // STEP 8: Click bottom-right "Run" button
-  // ---------------------------------------------------------------------------
   function aiStudioClickRunButton() {
     var runInfo = findRunButtonInfo();
     if (!runInfo) {
@@ -1195,9 +1459,572 @@
     });
   }
 
+  // ---------------------------------------------------------------------------
+  // NEW STEP 11 & 12: Auto-pause playing audio + detect audio ready + click Download
+  // ---------------------------------------------------------------------------
+  function findBottomAudioButtons() {
+    var buttons = queryAllDeep('button, [role="button"], a').filter(isInViewport);
+    var playBtn = null;
+    var pauseBtn = null;
+    var downloadBtn = null;
+    var bestDlScore = 0;
+
+    for (var i = 0; i < buttons.length; i++) {
+      var btn = buttons[i];
+      var rect = btn.getBoundingClientRect();
+      if (rect.top < window.innerHeight * 0.68) continue;
+      if (rect.left > window.innerWidth * 0.65) continue;
+
+      var aria = (btn.getAttribute('aria-label') || '').toLowerCase();
+      var title = (btn.getAttribute('title') || btn.getAttribute('mattooltip') || '').toLowerCase();
+      var txt = normText(btn).toLowerCase();
+      var html = (btn.innerHTML || '').toLowerCase();
+      var combined = aria + ' ' + title + ' ' + txt + ' ' + html;
+
+      if (aria.indexOf('pause') !== -1 || title.indexOf('pause') !== -1 || txt === 'pause') {
+        pauseBtn = btn;
+      } else if (aria.indexOf('play') !== -1 || title.indexOf('play') !== -1 || txt === 'play_arrow' || txt === 'play') {
+        playBtn = btn;
+      }
+
+      var dlScore = 0;
+      if (aria.indexOf('download') !== -1 || title.indexOf('download') !== -1) dlScore += 150;
+      if (txt === 'download' || txt === 'file_download' || txt === 'save_alt' || html.indexOf('download') !== -1) dlScore += 120;
+      if (btn.hasAttribute('download')) dlScore += 140;
+      if (dlScore > bestDlScore) {
+        bestDlScore = dlScore;
+        downloadBtn = btn;
+      }
+    }
+
+    // Positional fallback for Download button: right next to Play/Pause button on bottom-left!
+    if (!downloadBtn && (playBtn || pauseBtn)) {
+      var anchor = (playBtn || pauseBtn).getBoundingClientRect();
+      var nearest = null;
+      var nearestDx = 999;
+      for (var j = 0; j < buttons.length; j++) {
+        var b = buttons[j];
+        if (b === playBtn || b === pauseBtn) continue;
+        var r = b.getBoundingClientRect();
+        if (Math.abs(r.top - anchor.top) < 28 && r.left > anchor.right - 4 && r.left - anchor.right < 80) {
+          var dx = r.left - anchor.right;
+          if (dx < nearestDx) {
+            nearestDx = dx;
+            nearest = b;
+          }
+        }
+      }
+      downloadBtn = nearest;
+    }
+
+    return { playBtn: playBtn, pauseBtn: pauseBtn, downloadBtn: downloadBtn };
+  }
+
+  function aiStudioInspectAudioAndPause() {
+    var didPause = false;
+    var hasAudioReady = false;
+    var audioElements = queryAllDeep('audio');
+    for (var i = 0; i < audioElements.length; i++) {
+      var a = audioElements[i];
+      if (!a.paused && !a.ended) {
+        try {
+          a.pause();
+          a.muted = true;
+          didPause = true;
+        } catch (e) {}
+      }
+      if ((a.readyState >= 1 && isFinite(a.duration) && a.duration > 0.4) || (a.src && a.src.length > 10)) {
+        hasAudioReady = true;
+      }
+    }
+
+    var bar = findBottomAudioButtons();
+    if (bar.pauseBtn && !isButtonDisabled(bar.pauseBtn)) {
+      simulateSingleClick(bar.pauseBtn);
+      didPause = true;
+    }
+
+    // Check bottom player duration labels (non "0:00")
+    var hasNonZeroDuration = false;
+    var timeNodes = queryAllDeep('span, div, p').filter(isInViewport);
+    for (var t = 0; t < timeNodes.length; t++) {
+      var tr = timeNodes[t].getBoundingClientRect();
+      if (tr.top < window.innerHeight * 0.65) continue;
+      var txt = normText(timeNodes[t]);
+      if (/^\d{1,2}:\d{2}$/.test(txt) && txt !== '0:00' && txt !== '00:00') {
+        hasNonZeroDuration = true;
+        break;
+      }
+    }
+
+    var runInfo = findRunButtonInfo();
+    var isGenerating = !!(runInfo && runInfo.isStop);
+    var dlBtn = bar.downloadBtn;
+    var dlEnabled = !!(dlBtn && !isButtonDisabled(dlBtn));
+    var dlReady = !isGenerating && dlEnabled && (hasNonZeroDuration || hasAudioReady);
+    var dlPt = dlBtn ? getPointCoords(dlBtn) : { x: 0, y: 0, vw: window.innerWidth || 1, vh: window.innerHeight || 1 };
+
+    return JSON.stringify({
+      pausedNow: didPause,
+      isGenerating: isGenerating,
+      hasNonZeroDuration: hasNonZeroDuration,
+      hasAudioReady: hasAudioReady,
+      downloadReady: dlReady,
+      downloadEnabled: dlEnabled,
+      x: dlPt.x,
+      y: dlPt.y,
+      vw: dlPt.vw,
+      vh: dlPt.vh
+    });
+  }
+
+  function aiStudioClickDownloadAudio() {
+    var bar = findBottomAudioButtons();
+    var dlBtn = bar.downloadBtn;
+    if (!dlBtn) {
+      return JSON.stringify({ ok: false, reason: 'Bottom-left Download button not found' });
+    }
+    if (isButtonDisabled(dlBtn)) {
+      return JSON.stringify({ ok: false, disabled: true, reason: 'Download button is still disabled' });
+    }
+    var res = simulateSingleClick(dlBtn);
+    return JSON.stringify({ ok: res.clicked, x: res.x, y: res.y, vw: res.vw, vh: res.vh });
+  }
+
+  // ===========================================================================
+  // PART 3: GOOGLE GEMINI WEB APP (gemini.google.com) -> "Srt file" -> UPLOAD -> JSON COPY
+  // ===========================================================================
+
+  function isGeminiSidebarOpen() {
+    var nodes = queryAllDeep('a, button, div, span').filter(isInViewport);
+    var sawNewChat = false;
+    var sawLibraryOrNotebooks = false;
+    for (var i = 0; i < nodes.length; i++) {
+      var rect = nodes[i].getBoundingClientRect();
+      if (rect.left > window.innerWidth * 0.7) continue;
+      var t = normText(nodes[i]).toLowerCase();
+      if (t === 'new chat') sawNewChat = true;
+      if (t === 'library' || t === 'notebooks' || t === 'scheduled' || t === 'new notebook') sawLibraryOrNotebooks = true;
+      if (sawNewChat && sawLibraryOrNotebooks) return true;
+    }
+    return false;
+  }
+
+  function geminiInspectScreen() {
+    var host = (window.location.hostname || '').toLowerCase();
+    var isGemini = host.indexOf('gemini.google.com') !== -1;
+    var sidebarOpen = isGemini ? isGeminiSidebarOpen() : false;
+    return JSON.stringify({
+      isGemini: isGemini,
+      url: window.location.href,
+      sidebarOpen: sidebarOpen
+    });
+  }
+
+  function geminiClickSidebarMenu() {
+    if (isGeminiSidebarOpen()) {
+      return JSON.stringify({ ok: true, alreadyOpen: true });
+    }
+    var buttons = queryAllDeep('button, [role="button"], a').filter(isInViewport);
+    var best = null;
+    var bestScore = 0;
+    for (var i = 0; i < buttons.length; i++) {
+      var btn = buttons[i];
+      var rect = btn.getBoundingClientRect();
+      if (rect.top < 0 || rect.top > 120 || rect.left > 100) continue;
+      if (rect.width < 18 || rect.width > 76 || rect.height < 18 || rect.height > 76) continue;
+      var aria = (btn.getAttribute('aria-label') || '').toLowerCase();
+      var txt = normText(btn).toLowerCase();
+      var html = (btn.innerHTML || '').toLowerCase();
+      var score = 0;
+      if (aria.indexOf('main menu') !== -1 || aria.indexOf('navigation') !== -1 || aria.indexOf('sidebar') !== -1 || aria.indexOf('menu') !== -1) {
+        score += 140;
+      }
+      if (txt === 'menu' || html.indexOf('menu') !== -1) score += 90;
+      if (rect.left <= 64) score += 60;
+      if (score > bestScore) {
+        bestScore = score;
+        best = btn;
+      }
+    }
+    if (best) {
+      var res = simulateSingleClick(best);
+      return JSON.stringify({ ok: res.clicked, x: res.x, y: res.y, vw: res.vw, vh: res.vh });
+    }
+    return JSON.stringify({ ok: false, reason: 'Gemini top-left menu button not found' });
+  }
+
+  function geminiClickPinnedChat(chatName) {
+    var targetLower = (chatName || 'Srt file').toLowerCase().trim();
+    var nodes = queryAllDeep('a, button, [role="button"], [role="listitem"], div, span').filter(isInViewport);
+    var best = null;
+    var bestScore = 0;
+    for (var i = 0; i < nodes.length; i++) {
+      var el = nodes[i];
+      var rect = el.getBoundingClientRect();
+      if (rect.left > window.innerWidth * 0.78 || rect.top < 150) continue;
+      var txt = normText(el).toLowerCase();
+      if (!txt || txt.length > 60) continue;
+      var score = 0;
+      if (txt === targetLower) score += 150;
+      else if (txt.indexOf(targetLower) === 0) score += 110;
+      else if (txt.indexOf(targetLower) !== -1) score += 70;
+      else continue;
+
+      // Prefer tighter clickable label/item
+      if (rect.height >= 20 && rect.height <= 64) score += 40;
+      if (score > bestScore) {
+        bestScore = score;
+        best = el;
+      }
+    }
+    if (best) {
+      var clickTarget = findClickableAncestor(best, 76);
+      var res = simulateSingleClick(clickTarget, best, 0.35, 0.5);
+      return JSON.stringify({ ok: res.clicked, x: res.x, y: res.y, vw: res.vw, vh: res.vh, matched: normText(best) });
+    }
+    return JSON.stringify({ ok: false, reason: 'Pinned chat "' + chatName + '" not found in sidebar' });
+  }
+
+  function findGeminiUploadFilesOption() {
+    var nodes = queryAllDeep('button, [role="menuitem"], [role="option"], [role="button"], li, div, span').filter(isInViewport);
+    var best = null;
+    var bestLen = 999;
+    for (var i = 0; i < nodes.length; i++) {
+      var el = nodes[i];
+      var txt = normText(el).toLowerCase();
+      if (
+        txt === 'upload files' ||
+        txt === 'upload file' ||
+        txt === 'upload from device' ||
+        txt === 'upload audio' ||
+        (txt.indexOf('upload file') !== -1 && txt.length < 36)
+      ) {
+        if (txt.length < bestLen) {
+          bestLen = txt.length;
+          best = el;
+        }
+      }
+    }
+    return best ? { target: findClickableAncestor(best, 80), labelEl: best } : null;
+  }
+
+  function geminiClickPlusButton() {
+    if (findGeminiUploadFilesOption()) {
+      return JSON.stringify({ ok: true, menuAlreadyOpen: true });
+    }
+    var buttons = queryAllDeep('button, [role="button"]').filter(isInViewport);
+    var best = null;
+    var bestScore = 0;
+    for (var i = 0; i < buttons.length; i++) {
+      var btn = buttons[i];
+      var rect = btn.getBoundingClientRect();
+      if (rect.top < window.innerHeight * 0.40 || rect.left > window.innerWidth * 0.35) continue;
+      if (rect.width > 76 || rect.height > 76) continue;
+      var aria = (btn.getAttribute('aria-label') || '').toLowerCase();
+      var txt = normText(btn).toLowerCase();
+      var html = (btn.innerHTML || '').toLowerCase();
+      var score = 0;
+      if (aria.indexOf('upload') !== -1 || aria.indexOf('add file') !== -1 || aria.indexOf('attach') !== -1 || aria.indexOf('open upload') !== -1) {
+        score += 150;
+      }
+      if (txt === '+' || txt === 'add' || html.indexOf('add') !== -1 || html.indexOf('plus') !== -1) {
+        score += 100;
+      }
+      if (rect.left <= 95 && rect.top >= window.innerHeight * 0.50) {
+        score += 50;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        best = btn;
+      }
+    }
+    if (best) {
+      var res = simulateSingleClick(best);
+      return JSON.stringify({ ok: res.clicked, x: res.x, y: res.y, vw: res.vw, vh: res.vh });
+    }
+    return JSON.stringify({ ok: false, reason: 'Gemini + upload button not found' });
+  }
+
+  function geminiClickUploadFilesItem() {
+    var opt = findGeminiUploadFilesOption();
+    if (opt) {
+      var res = simulateSingleClick(opt.target, opt.labelEl);
+      return JSON.stringify({ ok: res.clicked, clickedMenuOption: true, x: res.x, y: res.y, vw: res.vw, vh: res.vh });
+    }
+    // Fallback: directly trigger any hidden <input type="file"> on Gemini page
+    var fileInputs = queryAllDeep('input[type="file"]');
+    if (fileInputs.length > 0) {
+      try {
+        fileInputs[fileInputs.length - 1].click();
+        return JSON.stringify({ ok: true, clickedFileInputDirectly: true });
+      } catch (e) {}
+    }
+    return JSON.stringify({ ok: false, reason: 'Upload files menu option not visible yet' });
+  }
+
+  function findGeminiPromptInput() {
+    var selectors = [
+      'rich-textarea [contenteditable="true"]',
+      '.ql-editor[contenteditable="true"]',
+      '[contenteditable="true"][role="textbox"]',
+      'textarea[placeholder*="Ask" i]',
+      'textarea[aria-label*="prompt" i]'
+    ];
+    for (var i = 0; i < selectors.length; i++) {
+      var list = queryAllDeep(selectors[i]).filter(isInViewport);
+      for (var j = 0; j < list.length; j++) {
+        var r = list[j].getBoundingClientRect();
+        if (r.top > window.innerHeight * 0.35 && r.width > 100) {
+          return list[j];
+        }
+      }
+    }
+    return null;
+  }
+
+  function geminiTypePrompt(promptText) {
+    var box = findGeminiPromptInput();
+    if (!box) {
+      return JSON.stringify({ ok: false, reason: 'Gemini prompt box not found' });
+    }
+    var pt = getPointCoords(box, 0.4, 0.5);
+    simulateSingleClick(box, box, 0.4, 0.5);
+    var ok = setNativeInputValue(box, promptText || 'Do same as before');
+    var cur = normText(box);
+    return JSON.stringify({
+      ok: ok && cur.length > 0,
+      textLength: cur.length,
+      x: pt.x,
+      y: pt.y,
+      vw: pt.vw,
+      vh: pt.vh
+    });
+  }
+
+  function geminiClickSendButton() {
+    var buttons = queryAllDeep('button, [role="button"]').filter(isInViewport);
+    var best = null;
+    var bestScore = 0;
+    for (var i = 0; i < buttons.length; i++) {
+      var btn = buttons[i];
+      var rect = btn.getBoundingClientRect();
+      if (rect.top < window.innerHeight * 0.35 || rect.right < window.innerWidth * 0.65) continue;
+      if (rect.width > 76 || rect.height > 76) continue;
+      var aria = (btn.getAttribute('aria-label') || '').toLowerCase();
+      var txt = normText(btn).toLowerCase();
+      var html = (btn.innerHTML || '').toLowerCase();
+      if (aria.indexOf('microphone') !== -1 || aria.indexOf('voice') !== -1 || aria.indexOf('stop') !== -1) continue;
+      var score = 0;
+      if (aria.indexOf('send') !== -1 || aria.indexOf('submit') !== -1) score += 150;
+      if (txt === 'send' || html.indexOf('send') !== -1) score += 110;
+      if (score > bestScore) {
+        bestScore = score;
+        best = btn;
+      }
+    }
+    if (!best) {
+      return JSON.stringify({ ok: false, disabled: false, reason: 'Gemini Send button not found' });
+    }
+    if (isButtonDisabled(best)) {
+      return JSON.stringify({ ok: false, disabled: true, reason: 'Gemini Send button is still disabled (file may still be uploading)' });
+    }
+    var res = simulateSingleClick(best);
+    return JSON.stringify({ ok: res.clicked, disabled: false, x: res.x, y: res.y, vw: res.vw, vh: res.vh });
+  }
+
+  function findGeminiFileOpenButtons() {
+    var all = queryAllDeep('button, [role="button"]').filter(isVisible);
+    var results = [];
+    for (var i = 0; i < all.length; i++) {
+      var btn = all[i];
+      var txt = normText(btn).toLowerCase();
+      if (txt === 'open') {
+        var r = btn.getBoundingClientRect();
+        if (r.top > 70 && r.width >= 36 && r.width <= 130 && r.height >= 22 && r.height <= 64) {
+          // Verify parent card looks like a file/JSON/code card (e.g. WORD_TIMING / JSON)
+          var card = btn.closest('div, section, article, mat-card') || btn.parentElement;
+          var cardTxt = card ? normText(card).toLowerCase() : '';
+          if (
+            cardTxt.indexOf('json') !== -1 ||
+            cardTxt.indexOf('word_timing') !== -1 ||
+            cardTxt.indexOf('srt') !== -1 ||
+            cardTxt.indexOf('open') !== -1
+          ) {
+            results.push({ btn: btn, top: r.top + window.scrollY, cardTxt: cardTxt.slice(0, 80) });
+          }
+        }
+      }
+    }
+    results.sort(function (a, b) { return a.top - b.top; });
+    return results;
+  }
+
+  function isGeminiGenerating() {
+    var buttons = queryAllDeep('button, [role="button"]').filter(isInViewport);
+    for (var i = 0; i < buttons.length; i++) {
+      var aria = (buttons[i].getAttribute('aria-label') || '').toLowerCase();
+      var txt = normText(buttons[i]).toLowerCase();
+      if (aria.indexOf('stop response') !== -1 || aria === 'stop' || txt === 'stop response' || txt === 'stop generating') {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function geminiInspectChatState() {
+    var openCards = findGeminiFileOpenButtons();
+    var responses = queryAllDeep('model-response, message-content, .model-response-text, [data-test-id*="response"]').filter(isVisible);
+    var generating = isGeminiGenerating();
+    var viewerOpen = isGeminiViewerOpen();
+    return JSON.stringify({
+      isGenerating: generating,
+      responseCount: responses.length,
+      openCardCount: openCards.length,
+      latestCardText: openCards.length > 0 ? openCards[openCards.length - 1].cardTxt : '',
+      viewerOpen: viewerOpen
+    });
+  }
+
+  function geminiClickLatestOpenCard() {
+    if (isGeminiViewerOpen()) {
+      return JSON.stringify({ ok: true, alreadyOpen: true });
+    }
+    // Scroll main chat container to bottom first so newest card is visible
+    try {
+      window.scrollTo(0, document.body.scrollHeight);
+    } catch (e) {}
+    var cards = findGeminiFileOpenButtons();
+    if (cards.length === 0) {
+      return JSON.stringify({ ok: false, reason: 'No JSON/file card with Open button found yet' });
+    }
+    var latest = cards[cards.length - 1];
+    var res = simulateSingleClick(latest.btn);
+    return JSON.stringify({
+      ok: res.clicked,
+      x: res.x,
+      y: res.y,
+      vw: res.vw,
+      vh: res.vh,
+      cardText: latest.cardTxt
+    });
+  }
+
+  function isGeminiViewerOpen() {
+    var btns = queryAllDeep('button, [role="button"]').filter(isInViewport);
+    for (var i = 0; i < btns.length; i++) {
+      var t = normText(btns[i]).toLowerCase();
+      if (t === 'export' || t.indexOf('export ') === 0) {
+        var r = btns[i].getBoundingClientRect();
+        if (r.top < 360) return true;
+      }
+    }
+    var editors = queryAllDeep('.cm-editor, .cm-content, code-viewer, [class*="immersive-editor"]').filter(isInViewport);
+    return editors.length > 0;
+  }
+
+  /**
+   * 3-layer FULL untruncated JSON/SRT text extractor for Gemini's opened file viewer:
+   * Layer 1: CodeMirror 6 internal doc state (returns 100% of all lines even if virtualized!)
+   * Layer 2: Full DOM <pre> / <code> / .cm-content text
+   * Layer 3: Also locates any Copy button so Kotlin can read full text from Android Clipboard if needed.
+   */
+  function geminiExtractOpenedFileContent() {
+    var bestText = '';
+    var title = '';
+
+    // Grab title near Export button (e.g. WORD_TIMING_...)
+    var headers = queryAllDeep('h1, h2, h3, div, span').filter(isInViewport);
+    for (var h = 0; h < headers.length; h++) {
+      var ht = normText(headers[h]);
+      if (ht.indexOf('WORD_TIMING') !== -1 || ht.indexOf('WOR') === 0 || ht.indexOf('.json') !== -1 || ht.indexOf('.srt') !== -1) {
+        var hr = headers[h].getBoundingClientRect();
+        if (hr.top < 380 && ht.length <= 80) {
+          title = ht;
+          break;
+        }
+      }
+    }
+
+    // Layer 1: Inspect CodeMirror 6 editors for full untruncated state.doc.toString()
+    var cmEditors = queryAllDeep('.cm-editor, .cm-content').filter(isVisible);
+    for (var c = 0; c < cmEditors.length; c++) {
+      var node = cmEditors[c];
+      try {
+        var view = (node.cmView && node.cmView.view) || node.__cmView || null;
+        if (!view && node.parentElement && node.parentElement.cmView) {
+          view = node.parentElement.cmView.view;
+        }
+        if (view && view.state && view.state.doc && typeof view.state.doc.toString === 'function') {
+          var fullDoc = view.state.doc.toString().trim();
+          if (fullDoc.length > bestText.length) {
+            bestText = fullDoc;
+          }
+        }
+      } catch (e) {}
+    }
+
+    // Layer 2: Read <pre>, <code>, .cm-content, [role="code"] text
+    var codeNodes = queryAllDeep('.cm-content, pre code, pre, code, [role="code"]').filter(isVisible);
+    for (var i = 0; i < codeNodes.length; i++) {
+      var txt = (codeNodes[i].innerText || codeNodes[i].textContent || '').trim();
+      if (txt.length > bestText.length && (txt.indexOf('"start"') !== -1 || txt.indexOf('"words"') !== -1 || txt.indexOf('[') === 0 || txt.indexOf('{') === 0 || txt.length > 80)) {
+        bestText = txt;
+      }
+    }
+
+    // Check if looks complete (for JSON array/object, verify matching closing bracket)
+    var trimmed = bestText.trim();
+    var looksTruncated =
+      (trimmed.indexOf('[') === 0 && trimmed.slice(-1) !== ']') ||
+      (trimmed.indexOf('{') === 0 && trimmed.slice(-1) !== '}');
+
+    return JSON.stringify({
+      ok: trimmed.length >= 20,
+      viewerOpen: isGeminiViewerOpen(),
+      title: title || 'WORD_TIMING.json',
+      length: trimmed.length,
+      looksTruncated: looksTruncated,
+      content: trimmed
+    });
+  }
+
+  function geminiClickViewerCopyOrExport() {
+    // 1. Check if a "Copy contents" / "Copy" menu item is already open under Export
+    var items = queryAllDeep('button, [role="menuitem"], [role="option"], div, span').filter(isInViewport);
+    for (var i = 0; i < items.length; i++) {
+      var txt = normText(items[i]).toLowerCase();
+      var aria = (items[i].getAttribute('aria-label') || '').toLowerCase();
+      if (txt === 'copy contents' || txt === 'copy code' || txt === 'copy' || aria === 'copy contents' || aria === 'copy code') {
+        var r = items[i].getBoundingClientRect();
+        if (r.top < 500) {
+          var res = simulateSingleClick(findClickableAncestor(items[i], 70), items[i]);
+          return JSON.stringify({ ok: res.clicked, copiedDirectly: true, x: res.x, y: res.y, vw: res.vw, vh: res.vh });
+        }
+      }
+    }
+
+    // 2. Otherwise click "Export" dropdown in the viewer header to reveal "Copy contents"
+    var btns = queryAllDeep('button, [role="button"]').filter(isInViewport);
+    for (var j = 0; j < btns.length; j++) {
+      var t = normText(btns[j]).toLowerCase();
+      if (t === 'export' || t.indexOf('export ') === 0) {
+        var br = btns[j].getBoundingClientRect();
+        if (br.top < 360) {
+          var er = simulateSingleClick(btns[j]);
+          return JSON.stringify({ ok: er.clicked, openedExport: true, x: er.x, y: er.y, vw: er.vw, vh: er.vh });
+        }
+      }
+    }
+
+    return JSON.stringify({ ok: false, reason: 'No Copy or Export button found in Gemini viewer' });
+  }
+
   window.__FlowraTtsBot = {
     __version: BOT_VERSION,
+    // Claude
     inspectClaudeState: inspectClaudeState,
+    // AI Studio
     inspectAiStudioScreen: inspectAiStudioScreen,
     aiStudioClickRunSettings: aiStudioClickRunSettings,
     aiStudioClickModelSelectorCard: aiStudioClickModelSelectorCard,
@@ -1205,8 +2032,30 @@
     aiStudioSelectAudioCategory: aiStudioSelectAudioCategory,
     aiStudioSelectTtsModel: aiStudioSelectTtsModel,
     aiStudioClickCreateNewDialog: aiStudioClickCreateNewDialog,
+    aiStudioIsVoiceActive: aiStudioIsVoiceActive,
+    aiStudioOpenSpeakerSettings: aiStudioOpenSpeakerSettings,
+    aiStudioPickVoiceInSpeakerSettings: aiStudioPickVoiceInSpeakerSettings,
+    aiStudioIsVoicePickedInModal: aiStudioIsVoicePickedInModal,
+    aiStudioCloseSpeakerSettings: aiStudioCloseSpeakerSettings,
+    aiStudioIsStyleActive: aiStudioIsStyleActive,
+    aiStudioOpenStyleMenu: aiStudioOpenStyleMenu,
+    aiStudioPickStyleOption: aiStudioPickStyleOption,
     aiStudioPasteScript: aiStudioPasteScript,
     aiStudioInspectSpeechBoxAndRun: aiStudioInspectSpeechBoxAndRun,
-    aiStudioClickRunButton: aiStudioClickRunButton
+    aiStudioClickRunButton: aiStudioClickRunButton,
+    aiStudioInspectAudioAndPause: aiStudioInspectAudioAndPause,
+    aiStudioClickDownloadAudio: aiStudioClickDownloadAudio,
+    // Gemini Web App
+    geminiInspectScreen: geminiInspectScreen,
+    geminiClickSidebarMenu: geminiClickSidebarMenu,
+    geminiClickPinnedChat: geminiClickPinnedChat,
+    geminiClickPlusButton: geminiClickPlusButton,
+    geminiClickUploadFilesItem: geminiClickUploadFilesItem,
+    geminiTypePrompt: geminiTypePrompt,
+    geminiClickSendButton: geminiClickSendButton,
+    geminiInspectChatState: geminiInspectChatState,
+    geminiClickLatestOpenCard: geminiClickLatestOpenCard,
+    geminiExtractOpenedFileContent: geminiExtractOpenedFileContent,
+    geminiClickViewerCopyOrExport: geminiClickViewerCopyOrExport
   };
 })();

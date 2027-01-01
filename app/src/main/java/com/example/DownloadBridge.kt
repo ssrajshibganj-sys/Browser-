@@ -25,6 +25,7 @@ import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import com.example.bot.ClaudeTtsBotManager
 import com.example.data.BrowserRepository
 import com.example.data.DownloadEntity
 import com.example.data.DownloadStatus
@@ -719,6 +720,12 @@ class StudioDownloadBridge(
                         folderLabel = folderLabel,
                         sizeBytes = fileSize
                     )
+                    ClaudeTtsBotManager.getInstance(context).onDownloadCompleted(
+                        fileName = finalName,
+                        mimeType = finalMime,
+                        savedUri = savedUri,
+                        sizeBytes = fileSize
+                    )
 
                     withContext(Dispatchers.Main) {
                         Toast.makeText(
@@ -838,6 +845,12 @@ class StudioDownloadBridge(
                         mimeType = safeMime,
                         fileUri = savedUri,
                         folderLabel = folderLabel,
+                        sizeBytes = payload.size.toLong()
+                    )
+                    ClaudeTtsBotManager.getInstance(context).onDownloadCompleted(
+                        fileName = safeName,
+                        mimeType = safeMime,
+                        savedUri = savedUri,
                         sizeBytes = payload.size.toLong()
                     )
                     withContext(Dispatchers.Main) {
@@ -2096,6 +2109,12 @@ object DownloadHelper {
                         mimeType = effectiveMime,
                         fileUri = savedUri,
                         folderLabel = folderLabel,
+                        sizeBytes = finalBytes
+                    )
+                    ClaudeTtsBotManager.getInstance(context).onDownloadCompleted(
+                        fileName = resolvedFileName,
+                        mimeType = effectiveMime,
+                        savedUri = savedUri,
                         sizeBytes = finalBytes
                     )
                     withContext(Dispatchers.Main) {

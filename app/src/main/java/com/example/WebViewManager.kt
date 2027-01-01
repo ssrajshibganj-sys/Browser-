@@ -360,7 +360,7 @@ class WebViewManager(private val appContext: Context) {
                     refererUrl = pageUrl.ifBlank { activeTab?.url.orEmpty() },
                     sourceTabId = activeId
                 )
-                if (currentSettings.askBeforeDownload) {
+                if (currentSettings.askBeforeDownload && !ClaudeTtsBotManager.getInstance(appContext).shouldAutoConfirmBotDownload()) {
                     _pendingDownload.value = req
                 } else {
                     executeDownloadRequest(req, suggestedName, destination)
@@ -2499,6 +2499,12 @@ class WebViewManager(private val appContext: Context) {
         callback: ValueCallback<Array<Uri>>,
         fileChooserParams: WebChromeClient.FileChooserParams
     ): Boolean {
+        val botAutoUploadUri = ClaudeTtsBotManager.getInstance(appContext).consumePendingAutoUploadUri()
+        if (botAutoUploadUri != null) {
+            callback.onReceiveValue(arrayOf(botAutoUploadUri))
+            return true
+        }
+
         filePathCallback?.onReceiveValue(null)
         filePathCallback = callback
 
@@ -2630,7 +2636,7 @@ class WebViewManager(private val appContext: Context) {
                     closeOAuthPopup(webView)
                 }
 
-                if (currentSettings.askBeforeDownload) {
+                if (currentSettings.askBeforeDownload && !ClaudeTtsBotManager.getInstance(appContext).shouldAutoConfirmBotDownload()) {
                     _pendingDownload.value = req
                 } else {
                     executeDownloadRequest(req, suggestedName, destination)

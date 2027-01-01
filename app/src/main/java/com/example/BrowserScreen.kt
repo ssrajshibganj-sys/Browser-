@@ -607,17 +607,21 @@ fun BrowserScreen(
             state = botState,
             onOpenClaudeTab = { botManager.openOrFocusClaudeTab(webViewManager) },
             onOpenAiStudioTab = { botManager.openOrFocusAiStudioTab(webViewManager) },
+            onOpenGeminiTab = { botManager.openOrFocusGeminiTab(webViewManager) },
             onStartAutoWatch = { botManager.startAutoWatchClaudeAndRun(webViewManager) },
             onCopyAndRunNow = { botManager.copyFromClaudeAndRunNow(webViewManager) },
             onRunWithCustomScript = { script ->
                 botManager.runAiStudioWithScript(webViewManager, script)
             },
+            onRunGeminiWithLastAudio = {
+                botManager.runGeminiStageWithLastAudio(webViewManager)
+            },
             onStopBot = { botManager.stopBot() },
             onResetBot = { botManager.resetBot() },
-            onCopyCapturedScript = { script ->
+            onCopyText = { label, text ->
                 val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                clipboard?.setPrimaryClip(ClipData.newPlainText("Flowra Claude Script", script))
-                Toast.makeText(context, "Script copied to clipboard", Toast.LENGTH_SHORT).show()
+                clipboard?.setPrimaryClip(ClipData.newPlainText("Flowra $label", text))
+                Toast.makeText(context, "$label copied to clipboard", Toast.LENGTH_SHORT).show()
             },
             onDismiss = { showBotSheet = false }
         )

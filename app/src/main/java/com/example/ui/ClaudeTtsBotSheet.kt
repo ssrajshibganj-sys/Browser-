@@ -62,25 +62,27 @@ import com.example.ui.theme.ChromeErrorRed
 import com.example.ui.theme.JetBrainsMonoFont
 
 private data class PipelineStepDisplay(
-    val number: Int,
+    val minStepNumber: Int,
+    val maxStepNumber: Int,
     val title: String,
     val detail: String
 )
 
-private val VIDEO_1_PIPELINE_STEPS = listOf(
-    PipelineStepDisplay(1, "Copy Video 1 script from Claude", "Reads finished script after PDF + TXT upload"),
-    PipelineStepDisplay(2, "Switch to AI Studio tab", "Leaves Claude tab & focuses aistudio.google.com"),
-    PipelineStepDisplay(3, "Open Run settings", "Taps top-right sliders icon in Playground"),
-    PipelineStepDisplay(4, "Open Model selection", "Taps top model card in Run settings drawer"),
-    PipelineStepDisplay(5, "Audio -> Gemini 3.8 Flash TTS", "Selects Audio filter & gemini-3.8-flash-tts"),
-    PipelineStepDisplay(6, "Create new dialog", "Taps '+ Create new dialog' in Speech Playground"),
-    PipelineStepDisplay(7, "Paste script into speech box", "Fills '<gasp>... (Type '<' for tags)' dialog box"),
-    PipelineStepDisplay(8, "Tap Run button", "Starts TTS audio generation in bottom-right")
+private val FULL_PIPELINE_STEPS = listOf(
+    PipelineStepDisplay(1, 1, "1. Copy script from Claude", "Reads latest finished script from claude.ai"),
+    PipelineStepDisplay(2, 5, "2. AI Studio -> Gemini 3.8 Flash TTS", "Playground -> Run settings -> Audio -> gemini-3.8-flash-tts"),
+    PipelineStepDisplay(6, 6, "3. Create new dialog", "Opens Speech Dialog editor"),
+    PipelineStepDisplay(7, 8, "4. Voice: Algenib · Style: Friendly", "Changes Speaker 1 from Fola to Algenib & sets Friendly style"),
+    PipelineStepDisplay(9, 10, "5. Paste script & Run", "Pastes script into speech box & taps Run"),
+    PipelineStepDisplay(11, 12, "6. Auto-Pause & Download WAV", "Silences auto-play audio & downloads finished voice file"),
+    PipelineStepDisplay(13, 14, "7. Gemini -> Pinned 'Srt file' chat", "Switches to gemini.google.com & opens 'Srt file'"),
+    PipelineStepDisplay(15, 16, "8. Upload WAV & 'Do same as before'", "Auto-uploads audio, sends prompt & waits for JSON"),
+    PipelineStepDisplay(17, 17, "9. Open & Copy full JSON", "Opens WORD_TIMING JSON & saves it in Bot section below")
 )
 
 /**
- * Compact floating HUD shown at the bottom of BrowserScreen while the bot is watching Claude
- * or stepping through AI Studio so the user can monitor progress and stop anytime.
+ * Compact floating HUD shown at the bottom of BrowserScreen while the bot is running
+ * so the user can monitor progress across Claude, AI Studio, and Gemini and stop anytime.
  */
 @Composable
 fun ClaudeTtsBotFloatingHud(
@@ -117,7 +119,7 @@ fun ClaudeTtsBotFloatingHud(
                     text = if (state.isWatchingClaude) {
                         "Bot Watching Claude (Video ${state.videoNumber})"
                     } else {
-                        "Step ${state.currentStep.stepNumber}/8 · ${state.currentStep.label}"
+                        "Step ${state.currentStep.stepNumber}/17 · ${state.currentStep.label}"
                     },
                     style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                     maxLines = 1,
@@ -155,12 +157,14 @@ fun ClaudeTtsBotSheet(
     state: ClaudeTtsBotState,
     onOpenClaudeTab: () -> Unit,
     onOpenAiStudioTab: () -> Unit,
+    onOpenGeminiTab: () -> Unit,
     onStartAutoWatch: () -> Unit,
     onCopyAndRunNow: () -> Unit,
     onRunWithCustomScript: (String) -> Unit,
+    onRunGeminiWithLastAudio: () -> Unit,
     onStopBot: () -> Unit,
     onResetBot: () -> Unit,
-    onCopyCapturedScript: (String) -> Unit,
+    onCopyText: (label: String, text: String) -> Unit,
     onDismiss: () -> Unit
 ) {
     var editableScript by remember(state.capturedScript) {
@@ -177,7 +181,7 @@ fun ClaudeTtsBotSheet(
             tonalElevation = 4.dp,
             modifier = Modifier
                 .fillMaxWidth()
-                .fillMaxHeight(0.90f)
+                .fillMaxHeight(0.92f)
                 .testTag("claude_tts_bot_sheet")
         ) {
             Column(modifier = Modifier.fillMaxWidth()) {
@@ -205,13 +209,17 @@ fun ClaudeTtsBotSheet(
                     Spacer(modifier = Modifier.width(12.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Claude -> AI Studio TTS Bot",
-                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                            text = "Claude -> AI Studio -> Gemini Bot",
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "Video ${state.videoNumber} · ${state.targetModelName} · v2",
+                            text = "Video ${state.videoNumber} · ${state.targetVoiceName} · ${state.targetStyleName} · v3",
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                     IconButton(
@@ -288,18 +296,18 @@ fun ClaudeTtsBotSheet(
                         }
                     }
 
-                    // 2. Paired Browser Tabs Row (Claude Tab + AI Studio Tab)
+                    // 2. Paired Browser Tabs Row (Claude + AI Studio + Gemini)
                     Text(
-                        text = "Browser Tabs Setup",
+                        text = "Connected Browser Tabs (3)",
                         style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
                     )
                     Row(
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         TabLinkCard(
-                            title = "Claude Tab",
-                            subtitle = if (state.claudeTabId != null) "Connected (#${state.claudeTabId})" else "Not open",
+                            title = "Claude",
+                            subtitle = if (state.claudeTabId != null) "#${state.claudeTabId}" else "Open",
                             isReady = state.claudeTabId != null,
                             onClick = {
                                 onOpenClaudeTab()
@@ -308,11 +316,21 @@ fun ClaudeTtsBotSheet(
                             modifier = Modifier.weight(1f)
                         )
                         TabLinkCard(
-                            title = "AI Studio Tab",
-                            subtitle = if (state.aiStudioTabId != null) "Connected (#${state.aiStudioTabId})" else "Auto-opens",
+                            title = "AI Studio",
+                            subtitle = if (state.aiStudioTabId != null) "#${state.aiStudioTabId}" else "Auto",
                             isReady = state.aiStudioTabId != null,
                             onClick = {
                                 onOpenAiStudioTab()
+                                onDismiss()
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                        TabLinkCard(
+                            title = "Gemini",
+                            subtitle = if (state.geminiTabId != null) "#${state.geminiTabId}" else "Auto",
+                            isReady = state.geminiTabId != null,
+                            onClick = {
+                                onOpenGeminiTab()
                                 onDismiss()
                             },
                             modifier = Modifier.weight(1f)
@@ -348,7 +366,7 @@ fun ClaudeTtsBotSheet(
                         ) {
                             Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text("Copy Claude Script & Run Now", fontWeight = FontWeight.SemiBold)
+                            Text("Copy Claude Script & Run Full Bot", fontWeight = FontWeight.SemiBold)
                         }
 
                         OutlinedButton(
@@ -368,9 +386,119 @@ fun ClaudeTtsBotSheet(
                         }
                     }
 
-                    // 4. Video 1 Automated Pipeline Steps
+                    // 4. Dedicated Section: Gemini Word-Timing JSON / SRT Output
+                    val jsonLines = remember(state.geminiOutputText) {
+                        if (state.geminiOutputText.isBlank()) 0 else state.geminiOutputText.lines().size
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = if (state.geminiOutputText.isNotBlank()) {
+                            ChromeEmeraldShield.copy(alpha = 0.08f)
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerLow
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(
+                                width = 1.dp,
+                                color = if (state.geminiOutputText.isNotBlank()) {
+                                    ChromeEmeraldShield.copy(alpha = 0.55f)
+                                } else {
+                                    MaterialTheme.colorScheme.outlineVariant
+                                },
+                                shape = RoundedCornerShape(16.dp)
+                            )
+                            .testTag("gemini_json_output_section")
+                    ) {
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(14.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Gemini Word-Timing JSON Output",
+                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+                                    )
+                                    Text(
+                                        text = if (state.geminiOutputText.isNotBlank()) {
+                                            "${state.geminiOutputTitle.ifBlank { "WORD_TIMING.json" }} · $jsonLines lines · ${state.geminiOutputText.length} chars"
+                                        } else if (state.downloadedAudioName.isNotBlank()) {
+                                            "Audio saved: ${state.downloadedAudioName}"
+                                        } else {
+                                            "Copied JSON from Gemini ('${state.geminiChatName}') will be stored here."
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+
+                            if (state.geminiOutputText.isNotBlank()) {
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .border(
+                                            width = 1.dp,
+                                            color = MaterialTheme.colorScheme.outlineVariant,
+                                            shape = RoundedCornerShape(10.dp)
+                                        )
+                                ) {
+                                    Text(
+                                        text = state.geminiOutputText.take(650) +
+                                            if (state.geminiOutputText.length > 650) "\n... (${state.geminiOutputText.length} total chars)" else "",
+                                        style = MaterialTheme.typography.bodySmall.copy(
+                                            fontFamily = JetBrainsMonoFont,
+                                            fontSize = 11.sp
+                                        ),
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.padding(10.dp)
+                                    )
+                                }
+                            }
+
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Button(
+                                    onClick = { onCopyText("Word-Timing JSON", state.geminiOutputText) },
+                                    enabled = state.geminiOutputText.isNotBlank(),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Copy JSON")
+                                }
+                                if (state.downloadedAudioUri.isNotBlank()) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            onRunGeminiWithLastAudio()
+                                            onDismiss()
+                                        },
+                                        enabled = !state.isBusy,
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text("Run Gemini", maxLines = 1)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 5. Full Automation Pipeline Steps
                     Text(
-                        text = "Video 1 Automation Pipeline",
+                        text = "Full Automation Pipeline",
                         style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
                     )
                     Surface(
@@ -385,11 +513,13 @@ fun ClaudeTtsBotSheet(
                             )
                     ) {
                         Column(modifier = Modifier.padding(14.dp)) {
-                            VIDEO_1_PIPELINE_STEPS.forEachIndexed { index, stepItem ->
+                            FULL_PIPELINE_STEPS.forEachIndexed { index, stepItem ->
                                 val isCompleted =
                                     state.currentStep == BotStep.COMPLETED_VIDEO_1 ||
-                                        (state.isBusy && state.currentStep.stepNumber > stepItem.number)
-                                val isActive = state.isBusy && state.currentStep.stepNumber == stepItem.number
+                                        (state.isBusy && state.currentStep.stepNumber > stepItem.maxStepNumber)
+                                val isActive =
+                                    state.isBusy &&
+                                        state.currentStep.stepNumber in stepItem.minStepNumber..stepItem.maxStepNumber
 
                                 Row(
                                     verticalAlignment = Alignment.Top,
@@ -418,7 +548,7 @@ fun ClaudeTtsBotSheet(
                                     Spacer(modifier = Modifier.width(10.dp))
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
-                                            text = "${stepItem.number}. ${stepItem.title}",
+                                            text = stepItem.title,
                                             style = MaterialTheme.typography.bodyMedium.copy(
                                                 fontWeight = if (isActive || isCompleted) FontWeight.SemiBold else FontWeight.Normal
                                             )
@@ -430,7 +560,7 @@ fun ClaudeTtsBotSheet(
                                         )
                                     }
                                 }
-                                if (index < VIDEO_1_PIPELINE_STEPS.lastIndex) {
+                                if (index < FULL_PIPELINE_STEPS.lastIndex) {
                                     HorizontalDivider(
                                         color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
                                         modifier = Modifier.padding(vertical = 2.dp)
@@ -440,16 +570,16 @@ fun ClaudeTtsBotSheet(
                         }
                     }
 
-                    // 5. Captured Script Preview / Manual Re-run
+                    // 6. Captured Script Preview / Manual Re-run
                     Text(
-                        text = "Captured Script (${state.scriptWordCount} words)",
+                        text = "Captured Claude Script (${state.scriptWordCount} words)",
                         style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
                     )
                     OutlinedTextField(
                         value = editableScript,
                         onValueChange = { editableScript = it },
                         placeholder = {
-                            Text("Script copied from Claude will appear here (or paste manually to test AI Studio TTS).")
+                            Text("Script copied from Claude will appear here (or paste manually to run AI Studio + Gemini).")
                         },
                         minLines = 3,
                         maxLines = 6,
@@ -460,7 +590,7 @@ fun ClaudeTtsBotSheet(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         OutlinedButton(
-                            onClick = { onCopyCapturedScript(editableScript) },
+                            onClick = { onCopyText("Script", editableScript) },
                             enabled = editableScript.isNotBlank(),
                             modifier = Modifier.weight(1f)
                         ) {
@@ -478,11 +608,11 @@ fun ClaudeTtsBotSheet(
                         ) {
                             Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Send to TTS")
+                            Text("Run Pipeline")
                         }
                     }
 
-                    // 6. Reserved Video 2 Trigger Slot (per user: Video 2 will be configured next)
+                    // 7. Reserved Video 2 Trigger Slot
                     Surface(
                         shape = RoundedCornerShape(14.dp),
                         color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.65f),
@@ -495,14 +625,14 @@ fun ClaudeTtsBotSheet(
                             )
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = "Once Video 1 TTS finishes, tell us your Video 2 button flow and we will wire it right into this slot.",
+                                text = "Ready for your next Video 2 automation step whenever you'd like to add it.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                     }
 
-                    // 7. Activity Log
+                    // 8. Activity Log
                     if (state.logs.isNotEmpty()) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -535,7 +665,7 @@ fun ClaudeTtsBotSheet(
                                 verticalArrangement = Arrangement.spacedBy(4.dp),
                                 modifier = Modifier.padding(12.dp)
                             ) {
-                                state.logs.take(12).forEach { entry ->
+                                state.logs.take(16).forEach { entry ->
                                     Text(
                                         text = "[${entry.timestampLabel}] ${entry.message}",
                                         style = MaterialTheme.typography.bodySmall.copy(
@@ -575,12 +705,12 @@ private fun TabLinkCard(
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(12.dp)
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp)
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = title,
-                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -596,7 +726,7 @@ private fun TabLinkCard(
                 imageVector = Icons.Default.OpenInNew,
                 contentDescription = "Open $title",
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(16.dp)
+                modifier = Modifier.size(14.dp)
             )
         }
     }
