@@ -124,12 +124,24 @@ class ClaudeTtsBotTest {
         bot.updateDetectedVideoPagesSpec("2-3, 6")
         assertEquals("2-3, 6", bot.state.value.detectedVideoPagesSpec)
 
+        // Verify captured script editing & checkpoint preservation on stopBot() vs clearing on resetBot()
+        bot.updateCapturedScript("Hello physics learners, welcome to Video 1.")
+        assertEquals(7, bot.state.value.scriptWordCount)
+        assertEquals(BotCheckpoint.SCRIPT_CAPTURED, bot.state.value.resumeCheckpoint)
+        assertTrue(bot.state.value.hasResumeCheckpoint)
+        bot.stopBot()
+        assertFalse(bot.state.value.isBusy)
+        assertEquals(BotCheckpoint.SCRIPT_CAPTURED, bot.state.value.resumeCheckpoint)
+        assertTrue(bot.state.value.hasResumeCheckpoint)
+
         bot.resetBot()
+        assertEquals(BotCheckpoint.NONE, bot.state.value.resumeCheckpoint)
+        assertFalse(bot.state.value.hasResumeCheckpoint)
         webViewManager.closeAllTabsAndResetToStartPage()
     }
 
     @Test
-    fun `verify bot toolbar button opens 4-tab automation sheet with PDF Folder, Main Prompt, and Gemini JSON sections`() {
+    fun `verify bot toolbar button opens 4-tab automation sheet with PDF Folder, Main Prompt, Arena Page Images Folder, and Gemini JSON sections`() {
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("claude_tts_bot_toolbar_button").assertIsDisplayed().performClick()
         composeRule.waitForIdle()
@@ -140,6 +152,7 @@ class ClaudeTtsBotTest {
         composeRule.onNodeWithTag("claude_script_prompt_input").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("arena_main_prompt_section").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("arena_main_prompt_input").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("arena_page_images_section").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("arena_video_pages_input").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("bot_run_full_button").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("gemini_json_output_section").performScrollTo().assertIsDisplayed()

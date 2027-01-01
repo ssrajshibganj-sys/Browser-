@@ -107,7 +107,12 @@ class BrowserService : Service() {
 
     @Synchronized
     private fun syncKeepAliveHardwareState() {
-        val needsActiveKeepAlive = DownloadHelper.activeDownloadCount() > 0
+        val isBotBusy = try {
+            com.example.bot.ClaudeTtsBotManager.getInstance(applicationContext).state.value.isBusy
+        } catch (_: Exception) {
+            false
+        }
+        val needsActiveKeepAlive = DownloadHelper.activeDownloadCount() > 0 || isBotBusy
 
         if (needsActiveKeepAlive) {
             acquireHardwareLocks()

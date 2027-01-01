@@ -8,6 +8,8 @@ import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.webkit.WebView
+import com.example.BrowserService
+import com.example.PwaWebViewPool
 import com.example.WebViewManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -61,7 +63,8 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
         ClaudeTtsBotState(
             claudePromptScript = prefs.getString(KEY_CLAUDE_PROMPT_SCRIPT, "") ?: "",
             arenaMainPrompt = prefs.getString(KEY_ARENA_MAIN_PROMPT, "") ?: "",
-            arenaAutoSend = prefs.getBoolean(KEY_ARENA_AUTO_SEND, true)
+            arenaAutoSend = prefs.getBoolean(KEY_ARENA_AUTO_SEND, true),
+            arenaPageImages = BotPdfPageHelper.loadSavedArenaPageImages(appContext)
         )
     )
     val state: StateFlow<ClaudeTtsBotState> = _state.asStateFlow()
@@ -85,7 +88,7 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
         const val AI_STUDIO_DEFAULT_URL = "https://aistudio.google.com/prompts/new_chat"
         const val GEMINI_DEFAULT_URL = "https://gemini.google.com/app"
         const val ARENA_DEFAULT_URL = "https://arena.ai"
-        private const val BOT_JS_VERSION = 9
+        private const val BOT_JS_VERSION = 10
         private const val BOT_PREFS_NAME = "flowra_bot_prefs"
         private const val KEY_CLAUDE_PROMPT_SCRIPT = "claude_prompt_script"
         private const val KEY_ARENA_MAIN_PROMPT = "arena_main_prompt"
@@ -289,6 +292,27 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
         }
     }
 
+    private fun syncBackgroundKeepAlive(webViewManager: WebViewManager? = null) {
+        try {
+            val tabCount = webViewManager?.tabsState?.value?.size
+                ?: WebViewManager.getInstanceIfCreated()?.tabsState?.value?.size
+                ?: 1
+            BrowserService.startKeepAliveService(
+                context = appContext,
+                tabCount = tabCount.coerceAtLeast(1),
+                pwaCount = PwaWebViewPool.liveCount()
+            )
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun ensureTabFocusedForTouch(webViewManager: WebViewManager, tabId: Int) {
+        if (webViewManager.activeTabId.value != tabId) {
+            webViewManager.selectTab(tabId)
+            webViewManager.reapplyActiveTabVisibility()
+        }
+    }
+
     fun stopBot() {
         awaitingAudioDownload = false
         audioDownloadDeferred?.cancel()
@@ -296,16 +320,29 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
         clearPendingAutoUploadUris()
         activeJob?.cancel()
         activeJob = null
+        val prev = _state.value
+        val pausedLabel = if (prev.currentStep != BotStep.IDLE && prev.currentStep != BotStep.ERROR) {
+            prev.currentStep.label
+        } else {
+            prev.pausedAtStepLabel
+        }
+        val resumeHint = if (prev.resumeCheckpoint != BotCheckpoint.NONE) {
+            "Paused (${prev.resumeCheckpoint.shortLabel}). Tap 'Resume Bot' to continue."
+        } else {
+            "Bot stopped by user."
+        }
         _state.update {
             it.copy(
                 isRunning = false,
                 isWatchingClaude = false,
                 currentStep = BotStep.IDLE,
-                statusMessage = "Bot stopped by user.",
+                pausedAtStepLabel = pausedLabel,
+                statusMessage = resumeHint,
                 errorMessage = null
             )
         }
-        appendLog("Bot stopped.")
+        appendLog("Bot stopped. ${if (prev.resumeCheckpoint != BotCheckpoint.NONE) "Saved resume point: ${prev.resumeCheckpoint.shortLabel}" else ""}".trim())
+        syncBackgroundKeepAlive()
     }
 
     fun setSelectedPdf(uri: Uri, displayName: String, sizeBytes: Long) {
@@ -315,6 +352,7 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                 selectedPdfName = safeName,
                 selectedPdfUri = uri.toString(),
                 selectedPdfSizeBytes = sizeBytes.coerceAtLeast(0L),
+                arenaImagesPreparedForSpec = "",
                 statusMessage = "PDF ready ($safeName). Tap 'Run Full Bot' to start from Step 1.",
                 errorMessage = null
             )
@@ -327,7 +365,8 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
             it.copy(
                 selectedPdfName = "",
                 selectedPdfUri = "",
-                selectedPdfSizeBytes = 0L
+                selectedPdfSizeBytes = 0L,
+                arenaImagesPreparedForSpec = ""
             )
         }
     }
@@ -351,6 +390,92 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
         _state.update { it.copy(detectedVideoPagesSpec = spec) }
     }
 
+    fun updateCapturedScript(text: String) {
+        val words = text.trim().split(Regex("\\s+")).count { it.isNotBlank() }
+        _state.update { it.copy(capturedScript = text, scriptWordCount = words) }
+    }
+
+    /**
+     * Immediately extracts the pages listed in [detectedVideoPagesSpec] from the selected PDF
+     * into the persistent Arena Page Images folder so they are visible & ready in the Bot Sheet.
+     */
+    fun prepareArenaPageImagesNow() {
+        val current = _state.value
+        val pages = BotPdfPageHelper.parsePageSpec(current.detectedVideoPagesSpec)
+        if (!current.hasSelectedPdf || pages.isEmpty()) {
+            appendLog("Select a PDF and enter page numbers (e.g. 1-4) to extract page images.")
+            return
+        }
+        val pdfUri = try {
+            Uri.parse(current.selectedPdfUri)
+        } catch (_: Exception) {
+            null
+        } ?: return
+
+        botScope.launch {
+            val saved = BotPdfPageHelper.extractPagesToPersistentImages(
+                context = appContext,
+                sourcePdfUri = pdfUri,
+                requestedPages = pages,
+                videoNumber = current.videoNumber
+            )
+            val normalizedSpec = BotPdfPageHelper.formatPageList(pages)
+            val summary = if (saved.isNotEmpty()) {
+                "${saved.size} JPG image${if (saved.size == 1) "" else "s"} ready (pages $normalizedSpec)"
+            } else {
+                ""
+            }
+            _state.update {
+                it.copy(
+                    arenaPageImages = saved,
+                    arenaImagesPreparedForSpec = if (saved.isNotEmpty()) normalizedSpec else "",
+                    lastSlicedPdfName = summary
+                )
+            }
+            if (saved.isNotEmpty()) {
+                appendLog("Saved $summary inside Arena Page Images folder.")
+            } else {
+                appendLog("Could not extract pages ($normalizedSpec) from PDF (check page range).", isError = true)
+            }
+        }
+    }
+
+    fun addManualArenaPageImages(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        botScope.launch {
+            val updated = BotPdfPageHelper.importManualImagesToArenaFolder(appContext, uris)
+            _state.update {
+                it.copy(
+                    arenaPageImages = updated,
+                    lastSlicedPdfName = "${updated.size} image${if (updated.size == 1) "" else "s"} in folder"
+                )
+            }
+            appendLog("Added ${uris.size} image(s) to Arena Page Images folder (${updated.size} total).")
+        }
+    }
+
+    fun removeArenaPageImage(filePath: String) {
+        val updated = BotPdfPageHelper.deleteArenaPageImage(appContext, filePath)
+        _state.update {
+            it.copy(
+                arenaPageImages = updated,
+                lastSlicedPdfName = if (updated.isNotEmpty()) "${updated.size} image(s) in folder" else ""
+            )
+        }
+    }
+
+    fun clearArenaPageImages() {
+        val updated = BotPdfPageHelper.clearArenaPageImagesFolder(appContext)
+        _state.update {
+            it.copy(
+                arenaPageImages = updated,
+                arenaImagesPreparedForSpec = "",
+                lastSlicedPdfName = ""
+            )
+        }
+        appendLog("Cleared Arena Page Images folder.")
+    }
+
     internal fun captureVideoPagesFromClaudeText(fullMessageText: String, fallbackScript: String = "") {
         val videoNum = _state.value.videoNumber
         val detected = BotPdfPageHelper.extractPagesFromClaudeResponse(fullMessageText, videoNum)
@@ -359,6 +484,36 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
             val formatted = BotPdfPageHelper.formatPageList(detected)
             _state.update { it.copy(detectedVideoPagesSpec = formatted) }
             appendLog("Noted PDF pages for Video $videoNum from Claude: $formatted (${detected.size} page${if (detected.size == 1) "" else "s"})")
+
+            // Immediately pre-extract these pages into the persistent Arena Page Images folder in background!
+            val current = _state.value
+            if (current.hasSelectedPdf) {
+                val pdfUri = try {
+                    Uri.parse(current.selectedPdfUri)
+                } catch (_: Exception) {
+                    null
+                }
+                if (pdfUri != null) {
+                    botScope.launch {
+                        val saved = BotPdfPageHelper.extractPagesToPersistentImages(
+                            context = appContext,
+                            sourcePdfUri = pdfUri,
+                            requestedPages = detected,
+                            videoNumber = videoNum
+                        )
+                        if (saved.isNotEmpty()) {
+                            _state.update {
+                                it.copy(
+                                    arenaPageImages = saved,
+                                    arenaImagesPreparedForSpec = formatted,
+                                    lastSlicedPdfName = "${saved.size} JPG image${if (saved.size == 1) "" else "s"} ready (pages $formatted)"
+                                )
+                            }
+                            appendLog("Pre-saved ${saved.size} JPG page image(s) into Arena Page Images folder!")
+                        }
+                    }
+                }
+            }
         } else {
             appendLog("No explicit PDF page numbers detected in Claude response for Video $videoNum.")
         }
@@ -381,6 +536,7 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                         errorMessage = null
                     )
                 }
+                syncBackgroundKeepAlive(webViewManager)
                 executeArenaStage(webViewManager, srtText, title)
             } catch (e: CancellationException) {
                 throw e
@@ -397,6 +553,7 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
         clearPendingAutoUploadUris()
         activeJob?.cancel()
         activeJob = null
+        val existingImages = BotPdfPageHelper.loadSavedArenaPageImages(appContext)
         _state.update {
             ClaudeTtsBotState(
                 targetModelName = it.targetModelName,
@@ -413,25 +570,61 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                 claudePromptScript = it.claudePromptScript,
                 arenaMainPrompt = it.arenaMainPrompt,
                 arenaAutoSend = it.arenaAutoSend,
+                arenaPageImages = existingImages,
                 claudeTabId = it.claudeTabId,
                 aiStudioTabId = it.aiStudioTabId,
                 geminiTabId = it.geminiTabId,
                 arenaTabId = it.arenaTabId
             )
         }
+        syncBackgroundKeepAlive()
     }
 
     /**
-     * Single unified entry point for the "Run Full Bot" button:
-     * - If a PDF is selected in PDF Folder OR a Claude Script prompt is configured:
-     *   Starts cleanly from Step 1 (auto-uploads PDF if selected -> pastes Claude Script -> clicks Send
-     *   -> waits & copies Claude reply -> AI Studio TTS -> Gemini SRT/JSON -> Arena.ai New Chat + Main Prompt).
-     * - Otherwise (no PDF & no Claude Script):
-     *   Inspects Claude: if a script reply already exists, copies it and runs AI Studio -> Gemini -> Arena.ai;
-     *   if Claude is empty or still generating, watches Claude automatically until the reply finishes.
+     * Single unified entry point for the ONE "Run Full Bot" / "Resume Bot" button:
+     * - If stopped/paused mid-way at a saved checkpoint (and forceRestartFromStep1 == false):
+     *   Resumes seamlessly from that exact checkpoint without repeating finished stages!
+     * - Otherwise starts fresh from Step 1 (Claude PDF + Claude Script -> AI Studio TTS -> Gemini SRT -> Arena.ai).
      */
-    fun runFullBot(webViewManager: WebViewManager) {
+    fun runFullBot(webViewManager: WebViewManager, forceRestartFromStep1: Boolean = false) {
+        if (forceRestartFromStep1) {
+            _state.update { it.copy(resumeCheckpoint = BotCheckpoint.NONE, pausedAtStepLabel = "") }
+        }
         val current = _state.value
+
+        // Resume directly from exact saved checkpoint if paused mid-pipeline!
+        if (!forceRestartFromStep1 && current.resumeCheckpoint != BotCheckpoint.NONE) {
+            when (current.resumeCheckpoint) {
+                BotCheckpoint.GEMINI_JSON_COPIED -> {
+                    if (current.geminiOutputText.isNotBlank()) {
+                        appendLog("Resuming bot from ${current.resumeCheckpoint.shortLabel}...")
+                        runArenaStageWithLastOutput(webViewManager)
+                        return
+                    }
+                }
+                BotCheckpoint.AUDIO_DOWNLOADED -> {
+                    if (current.downloadedAudioUri.isNotBlank()) {
+                        appendLog("Resuming bot from ${current.resumeCheckpoint.shortLabel}...")
+                        runGeminiStageWithLastAudio(webViewManager)
+                        return
+                    }
+                }
+                BotCheckpoint.SCRIPT_CAPTURED -> {
+                    if (current.capturedScript.isNotBlank()) {
+                        appendLog("Resuming bot from ${current.resumeCheckpoint.shortLabel}...")
+                        runAiStudioWithScript(webViewManager, current.capturedScript)
+                        return
+                    }
+                }
+                BotCheckpoint.CLAUDE_SENT -> {
+                    appendLog("Resuming bot from ${current.resumeCheckpoint.shortLabel}...")
+                    resumeFromClaudeReplyWait(webViewManager)
+                    return
+                }
+                BotCheckpoint.NONE -> Unit
+            }
+        }
+
         if (current.hasSelectedPdf || current.claudePromptScript.trim().isNotBlank()) {
             startPdfFullAutomation(webViewManager)
             return
@@ -441,6 +634,16 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
         activeJob?.cancel()
         activeJob = botScope.launch {
             try {
+                _state.update {
+                    it.copy(
+                        isRunning = true,
+                        isWatchingClaude = false,
+                        currentStep = BotStep.WATCHING_CLAUDE,
+                        statusMessage = "Opening Claude tab & checking for script...",
+                        errorMessage = null
+                    )
+                }
+                syncBackgroundKeepAlive(webViewManager)
                 refreshDetectedTabs(webViewManager)
                 val claudeTabId = openOrFocusClaudeTab(webViewManager)
                 if (claudeTabId == null) {
@@ -477,6 +680,78 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
         }
     }
 
+    private fun resumeFromClaudeReplyWait(webViewManager: WebViewManager) {
+        activeJob?.cancel()
+        activeJob = botScope.launch {
+            try {
+                _state.update {
+                    it.copy(
+                        isRunning = true,
+                        isWatchingClaude = true,
+                        currentStep = BotStep.WATCHING_CLAUDE,
+                        statusMessage = "Resumed: checking Claude reply...",
+                        errorMessage = null
+                    )
+                }
+                syncBackgroundKeepAlive(webViewManager)
+                refreshDetectedTabs(webViewManager)
+                val claudeTabId = openOrFocusClaudeTab(webViewManager)
+                if (claudeTabId == null) {
+                    failBot("Could not find Claude tab to resume.")
+                    return@launch
+                }
+                webViewManager.reapplyActiveTabVisibility()
+                val claudeWebView = webViewManager.getWebViewForTab(claudeTabId)
+                if (claudeWebView == null) {
+                    failBot("Claude WebView is not ready yet.")
+                    return@launch
+                }
+
+                var stableTicks = 0
+                var lastSeenScript = ""
+                for (tick in 0 until 600) {
+                    val wv = webViewManager.getWebViewForTab(claudeTabId) ?: continue
+                    ensureBotScriptInjected(wv)
+                    val snapshot = inspectClaude(wv)
+                    val isStreaming = snapshot?.optBoolean("isStreaming", false) == true
+                    val script = snapshot?.optString("fullScript", "")?.trim().orEmpty()
+
+                    if (isStreaming) {
+                        stableTicks = 0
+                        lastSeenScript = script
+                        if (tick % 4 == 0) {
+                            _state.update {
+                                it.copy(statusMessage = "Claude generating script (${script.length} chars)...")
+                            }
+                        }
+                        delay(1000L)
+                        continue
+                    }
+
+                    if (script.length >= 25) {
+                        if (script == lastSeenScript) stableTicks++ else {
+                            lastSeenScript = script
+                            stableTicks = 1
+                        }
+                        if (stableTicks >= 2) {
+                            val fullMsg = snapshot?.optString("fullMessageText", "")?.trim().orEmpty()
+                            captureVideoPagesFromClaudeText(fullMsg, script)
+                            appendLog("Resumed Claude script ready (${script.length} chars)! Continuing to AI Studio -> Gemini -> Arena...")
+                            executeFullAutomationPipeline(webViewManager, script)
+                            return@launch
+                        }
+                    }
+                    delay(1000L)
+                }
+                failBot("Timed out waiting for Claude reply after resume.")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failBot("Resume failed: ${e.message ?: "Unknown error"}")
+            }
+        }
+    }
+
     /**
      * Full hands-free PDF + Claude Script -> Claude -> AI Studio TTS -> Gemini SRT/JSON -> Arena.ai automation:
      * 1. Switches to Claude tab & silently uploads the PDF from PDF Folder (if selected).
@@ -507,11 +782,19 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
         activeJob?.cancel()
         activeJob = botScope.launch {
             try {
+                // CRITICAL: Immediately mark bot as running so top-bar Robot turns GREEN,
+                // floating draggable HUD appears, and BrowserService keep-alive activates!
+                _state.update {
+                    it.copy(
+                        isRunning = true,
+                        isWatchingClaude = false,
+                        currentStep = if (hasPdf) BotStep.UPLOADING_PDF_TO_CLAUDE else BotStep.SENDING_CLAUDE_PROMPT,
+                        statusMessage = if (hasPdf) "Opening Claude & uploading $pdfName..." else "Opening Claude & pasting Claude Script...",
+                        errorMessage = null
+                    )
+                }
+                syncBackgroundKeepAlive(webViewManager)
                 refreshDetectedTabs(webViewManager)
-                updateStep(
-                    if (hasPdf) BotStep.UPLOADING_PDF_TO_CLAUDE else BotStep.SENDING_CLAUDE_PROMPT,
-                    if (hasPdf) "Opening Claude & uploading $pdfName..." else "Opening Claude & pasting Claude Script..."
-                )
                 val claudeTabId = openOrFocusClaudeTab(webViewManager)
                 if (claudeTabId == null) {
                     failBot("Could not open Claude tab.")
@@ -663,13 +946,17 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                     delay(500L)
                 }
 
-                // Wait for Claude's upward arrow Send button to become enabled (large PDF upload may take up to ~60s) & click it!
+                // Wait for Claude's upward arrow Send button to become enabled (large 20+ MB PDFs may take up to ~45s) & click it!
                 var sentOk = false
+                var uploadWaitTicks = 0
                 for (attempt in 0 until 75) {
                     ensureBotScriptInjected(claudeWebView)
                     val preComp = evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeInspectComposer($quotedPdfName)")
-                    if (preComp?.optBoolean("isUploading", false) == true) {
-                        if (attempt % 4 == 0) {
+                    val isUploadingNow = preComp?.optBoolean("isUploading", false) == true
+                    val sendEnabledNow = preComp?.optBoolean("sendEnabled", false) == true
+                    if (isUploadingNow && !sendEnabledNow && uploadWaitTicks < 22) {
+                        uploadWaitTicks++
+                        if (uploadWaitTicks % 4 == 1) {
                             _state.update {
                                 it.copy(statusMessage = "Uploading $pdfName to Claude...")
                             }
@@ -679,7 +966,8 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                     }
 
                     val sendRes = evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeClickSendButton()")
-                    if (sendRes?.optBoolean("ok", false) == true) {
+                    val clickedSend = sendRes?.optBoolean("ok", false) == true
+                    if (clickedSend) {
                         delay(850L)
                         val postState = inspectClaude(claudeWebView)
                         val postComp = evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeInspectComposer($quotedPdfName)")
@@ -692,8 +980,9 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                             sentOk = true
                             break
                         }
-                        if (sendRes.optDouble("x", 0.0) > 0.0) {
+                        if (sendRes != null && sendRes.optDouble("x", 0.0) > 0.0) {
                             appendLog("Retrying Claude Send arrow with native touch tap...")
+                            ensureTabFocusedForTouch(webViewManager, claudeTabId)
                             performNativeWebViewTap(claudeWebView, sendRes)
                             delay(950L)
                             val postNative = inspectClaude(claudeWebView)
@@ -709,6 +998,27 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                             }
                         }
                     }
+
+                    // Layer 3 fallback: Enter key submit if Send arrow didn't respond (after 2 attempts & not disabled)
+                    val isDisabled = sendRes?.optBoolean("disabled", false) == true
+                    if (!isDisabled && attempt >= 2 && attempt % 3 == 2) {
+                        appendLog("Trying Enter submit fallback in Claude composer...")
+                        evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeSubmitWithEnter()")
+                        ensureTabFocusedForTouch(webViewManager, claudeTabId)
+                        performNativeEnterKey(claudeWebView)
+                        delay(950L)
+                        val postEnter = inspectClaude(claudeWebView)
+                        val postEnterComp = evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeInspectComposer($quotedPdfName)")
+                        val enterPath = postEnterComp?.optString("pathname", "") ?: ""
+                        if (postEnter?.optBoolean("isStreaming", false) == true ||
+                            (customPrompt.isNotBlank() && (postEnterComp?.optInt("promptLength", 1) ?: 1) == 0) ||
+                            (postEnter?.optInt("messageCount", 0) ?: 0) > baselineMsgCount ||
+                            (baselinePathname.contains("/new") && enterPath.contains("/chat/"))
+                        ) {
+                            sentOk = true
+                            break
+                        }
+                    }
                     delay(1000L)
                 }
 
@@ -716,6 +1026,7 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                     failBot("Uploaded PDF & prompt to Claude, but could not trigger the Send arrow button.")
                     return@launch
                 }
+                _state.update { it.copy(resumeCheckpoint = BotCheckpoint.CLAUDE_SENT) }
                 appendLog("Sent to Claude! Waiting for Claude to finish generating script...")
 
                 // Step 3: Wait for Claude's NEW response to finish streaming -> copy -> run full AI Studio + Gemini + Arena pipeline!
@@ -809,6 +1120,7 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                         errorMessage = null
                     )
                 }
+                syncBackgroundKeepAlive(webViewManager)
                 appendLog("Watching Claude tab (#$claudeTabId) for a new Video 1 script...")
 
                 var sawStreamingOrGrowth = false
@@ -888,6 +1200,7 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                         errorMessage = null
                     )
                 }
+                syncBackgroundKeepAlive(webViewManager)
                 appendLog("Extracting latest script from Claude tab (#$claudeTabId)...")
 
                 ensureBotScriptInjected(claudeWebView)
@@ -965,6 +1278,7 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                         errorMessage = null
                     )
                 }
+                syncBackgroundKeepAlive(webViewManager)
                 executeGeminiSrtStage(
                     webViewManager = webViewManager,
                     audioDownload = BotCompletedDownload(name, "audio/wav", audioUri, 0L)
@@ -990,12 +1304,14 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                 isRunning = true,
                 isWatchingClaude = false,
                 currentStep = BotStep.COPYING_SCRIPT,
+                resumeCheckpoint = BotCheckpoint.SCRIPT_CAPTURED,
                 capturedScript = script,
                 scriptWordCount = words,
                 statusMessage = "Copied Video ${it.videoNumber} script ($words words). Switching to AI Studio...",
                 errorMessage = null
             )
         }
+        syncBackgroundKeepAlive(webViewManager)
         appendLog("Copied script ($words words / ${script.length} chars) to clipboard.")
 
         // =====================================================================
@@ -1387,7 +1703,7 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
             }
         }
 
-        // Step 12: Click bottom-left Download button & wait for Flowra DownloadBridge to save the WAV file!
+        // Step 12: Download generated WAV via Download button OR direct <audio>/blob export via StudioDownloadBridge!
         updateStep(BotStep.DOWNLOADING_AUDIO, "Downloading generated audio file...")
         val deferred = CompletableDeferred<BotCompletedDownload>()
         audioDownloadDeferred = deferred
@@ -1396,37 +1712,65 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
         var completedDownload: BotCompletedDownload? = null
         try {
             var downloadTriggered = false
+            var triedDirectBlobExport = false
             for (attempt in 0 until 6) {
-                if (deferred.isCompleted) break
+                if (deferred.isCompleted) {
+                    completedDownload = deferred.getCompleted()
+                    break
+                }
                 ensureBotScriptInjected(aiWebView)
                 // Keep playback paused before downloading
                 evalBotJson(aiWebView, "window.__FlowraTtsBot.aiStudioInspectAudioAndPause()")
                 val dlRes = evalBotJson(aiWebView, "window.__FlowraTtsBot.aiStudioClickDownloadAudio()")
                 if (dlRes?.optBoolean("ok", false) == true) {
                     downloadTriggered = true
-                    // Wait up to 8s per attempt for DownloadBridge to finish writing the WAV
-                    val result = withTimeoutOrNull(8000L) { deferred.await() }
+                    val result = withTimeoutOrNull(4500L) { deferred.await() }
                     if (result != null) {
                         completedDownload = result
                         break
                     }
-                    // If DownloadBridge didn't fire from JS click, retry with native Android MotionEvent tap
-                    if (dlRes.optDouble("x", 0.0) > 0.0) {
-                        appendLog("Retrying Download button with native touch tap...")
-                        performNativeWebViewTap(aiWebView, dlRes)
-                        val resultNative = withTimeoutOrNull(12000L) { deferred.await() }
-                        if (resultNative != null) {
-                            completedDownload = resultNative
+                    // Check if clicking Download opened a submenu ("Download WAV")
+                    val subRes = evalBotJson(aiWebView, "window.__FlowraTtsBot.aiStudioClickDownloadAudio()")
+                    if (subRes?.optBoolean("clickedSubmenu", false) == true) {
+                        val subWait = withTimeoutOrNull(4500L) { deferred.await() }
+                        if (subWait != null) {
+                            completedDownload = subWait
                             break
                         }
                     }
                 }
-                delay(800L)
+
+                // 100%-reliable Direct <audio>/Blob Export fallback via StudioDownloadBridge!
+                if (!triedDirectBlobExport || attempt == 2) {
+                    triedDirectBlobExport = true
+                    val directRes = evalBotJson(aiWebView, "window.__FlowraTtsBot.aiStudioDirectExportAudioBlob()")
+                    if (directRes?.optBoolean("ok", false) == true) {
+                        downloadTriggered = true
+                        appendLog("Exporting TTS audio directly (${directRes.optString("mode", "blob")}) via Flowra DownloadBridge...")
+                        val directWait = withTimeoutOrNull(14000L) { deferred.await() }
+                        if (directWait != null) {
+                            completedDownload = directWait
+                            break
+                        }
+                    }
+                }
+
+                // Secondary native touch tap on Download button
+                if (dlRes != null && dlRes.optDouble("x", 0.0) > 0.0) {
+                    appendLog("Retrying Download button with native touch tap...")
+                    ensureTabFocusedForTouch(webViewManager, aiTabId)
+                    performNativeWebViewTap(aiWebView, dlRes)
+                    val resultNative = withTimeoutOrNull(7000L) { deferred.await() }
+                    if (resultNative != null) {
+                        completedDownload = resultNative
+                        break
+                    }
+                }
+                delay(700L)
             }
 
             if (completedDownload == null && downloadTriggered) {
-                // Allow extra time for large WAV files to finish streaming chunks to MediaStore
-                completedDownload = withTimeoutOrNull(35000L) { deferred.await() }
+                completedDownload = withTimeoutOrNull(25000L) { deferred.await() }
             }
         } finally {
             awaitingAudioDownload = false
@@ -1434,11 +1778,12 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
         }
 
         if (completedDownload == null) {
-            failBot("Clicked Download in AI Studio, but could not confirm saved audio file.")
+            failBot("Generated TTS audio in AI Studio, but could not save the WAV file.")
             return
         }
 
-        appendLog("Audio downloaded: ${completedDownload.fileName} (${completedDownload.sizeBytes / 1024} KB). Switching to Gemini...")
+        _state.update { it.copy(resumeCheckpoint = BotCheckpoint.AUDIO_DOWNLOADED) }
+        appendLog("Audio downloaded: ${completedDownload.fileName} (${(completedDownload.sizeBytes / 1024L).coerceAtLeast(1L)} KB). Switching to Gemini...")
 
         // =====================================================================
         // STAGE B: GOOGLE GEMINI (gemini.google.com) -> "Srt file" -> UPLOAD WAV -> JSON COPY
@@ -1820,6 +2165,7 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
 
         _state.update {
             it.copy(
+                resumeCheckpoint = BotCheckpoint.GEMINI_JSON_COPIED,
                 geminiOutputTitle = extractedTitle,
                 geminiOutputText = extractedContent
             )
@@ -2007,174 +2353,219 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
         appendLog("Pasted $outputTitle + Main Prompt (${combinedArenaText.length} chars) into Arena.ai!")
         delay(500L)
 
-        // Step 24: Convert the noted PDF pages into crisp JPG images and upload them via Arena.ai's bottom-left (+) button!
+        // Step 24: Prepare persistent Arena Page Images folder & upload ALL images via Dual-Engine (Direct JS + '+' Fallback)!
         var uploadedImagesSummary = ""
         val currentState = _state.value
         val requestedPages = BotPdfPageHelper.parsePageSpec(currentState.detectedVideoPagesSpec)
-        if (currentState.hasSelectedPdf && requestedPages.isNotEmpty()) {
-            val pagesLabel = BotPdfPageHelper.formatPageList(requestedPages)
+        val normalizedPagesSpec = BotPdfPageHelper.formatPageList(requestedPages)
+
+        var readyImages = BotPdfPageHelper.loadSavedArenaPageImages(appContext)
+        val needsFreshExtraction =
+            currentState.hasSelectedPdf &&
+                requestedPages.isNotEmpty() &&
+                (readyImages.isEmpty() || currentState.arenaImagesPreparedForSpec != normalizedPagesSpec)
+
+        if (needsFreshExtraction) {
             updateStep(
                 BotStep.UPLOADING_ARENA_PDF_PAGES,
-                "Converting PDF pages ($pagesLabel) to JPG images..."
+                "Saving PDF pages ($normalizedPagesSpec) as JPGs into Arena Page Images folder..."
             )
-            appendLog("Converting PDF pages ($pagesLabel) from ${currentState.selectedPdfName} into JPG images for Arena.ai...")
-
+            appendLog("Extracting PDF pages ($normalizedPagesSpec) from ${currentState.selectedPdfName} into Arena Page Images folder...")
             val sourcePdfUri = try {
                 Uri.parse(currentState.selectedPdfUri)
             } catch (_: Exception) {
                 null
             }
+            if (sourcePdfUri != null) {
+                readyImages = BotPdfPageHelper.extractPagesToPersistentImages(
+                    context = appContext,
+                    sourcePdfUri = sourcePdfUri,
+                    requestedPages = requestedPages,
+                    videoNumber = currentState.videoNumber
+                )
+                if (readyImages.isNotEmpty()) {
+                    _state.update {
+                        it.copy(
+                            arenaPageImages = readyImages,
+                            arenaImagesPreparedForSpec = normalizedPagesSpec,
+                            lastSlicedPdfName = "${readyImages.size} JPG image${if (readyImages.size == 1) "" else "s"} ready (pages $normalizedPagesSpec)"
+                        )
+                    }
+                }
+            }
+        }
 
-            if (sourcePdfUri == null) {
-                failBot("Selected PDF URI is invalid. Please re-select the PDF in PDF Folder.")
-                return
+        if (readyImages.isNotEmpty()) {
+            val imgCount = readyImages.size
+            val totalKb = (readyImages.sumOf { it.sizeBytes } / 1024L).coerceAtLeast(1L)
+            val exportSummaryLabel = "$imgCount page image${if (imgCount == 1) "" else "s"}"
+            updateStep(
+                BotStep.UPLOADING_ARENA_PDF_PAGES,
+                "Uploading $exportSummaryLabel from Arena Page Images folder..."
+            )
+            appendLog("Uploading $exportSummaryLabel ($totalKb KB) from Arena Page Images folder to Arena.ai...")
+
+            val quotedFirstName = JSONObject.quote(readyImages.first().fileName)
+            var attachedOk = false
+
+            // Engine 1 (Zero file-picker, 100% reliable): Direct Base64 DataTransfer -> <input type="file"> & Paste/Drop
+            val base64Json = BotPdfPageHelper.buildBase64JsonForArenaImages(readyImages)
+            if (!base64Json.isNullOrBlank()) {
+                val quotedBase64Json = JSONObject.quote(base64Json)
+                ensureBotScriptInjected(arenaWebView)
+                val directFiRes = evalBotJson(
+                    arenaWebView,
+                    "window.__FlowraTtsBot.arenaAttachBase64Images($quotedBase64Json, 'file_input')"
+                )
+                if (directFiRes?.optBoolean("ok", false) == true) {
+                    appendLog("Injected $imgCount image(s) directly (${directFiRes.optString("method", "file_input")}). Checking Arena previews...")
+                    for (checkTick in 0 until 6) {
+                        delay(550L)
+                        val st = evalBotJson(arenaWebView, "window.__FlowraTtsBot.arenaInspectAttachment($quotedFirstName)")
+                        val previews = st?.optInt("imagePreviewCount", 0) ?: 0
+                        val hasAtt = st?.optBoolean("hasAttachment", false) == true
+                        if (previews >= imgCount || (hasAtt && checkTick >= 2)) {
+                            attachedOk = true
+                            break
+                        }
+                    }
+                }
+                if (!attachedOk) {
+                    ensureBotScriptInjected(arenaWebView)
+                    val pasteDropRes = evalBotJson(
+                        arenaWebView,
+                        "window.__FlowraTtsBot.arenaAttachBase64Images($quotedBase64Json, 'paste_drop')"
+                    )
+                    if (pasteDropRes?.optBoolean("ok", false) == true) {
+                        appendLog("Tried direct image paste/drop into Arena composer (${pasteDropRes.optString("method", "paste")})...")
+                        for (checkTick in 0 until 6) {
+                            delay(550L)
+                            val st = evalBotJson(arenaWebView, "window.__FlowraTtsBot.arenaInspectAttachment($quotedFirstName)")
+                            val previews = st?.optInt("imagePreviewCount", 0) ?: 0
+                            val hasAtt = st?.optBoolean("hasAttachment", false) == true
+                            if (previews >= imgCount || (hasAtt && checkTick >= 2)) {
+                                attachedOk = true
+                                break
+                            }
+                        }
+                    }
+                }
             }
 
-            val exportedImages = BotPdfPageHelper.extractPagesToTempImages(
-                context = appContext,
-                sourcePdfUri = sourcePdfUri,
-                requestedPages = requestedPages,
-                videoNumber = currentState.videoNumber
-            )
-
-            if (exportedImages == null) {
-                appendLog(
-                    "Could not convert pages ($pagesLabel) from ${currentState.selectedPdfName} to images (pages may be out of range); continuing without page images.",
-                    isError = false
-                )
-            } else {
-                val imgCount = exportedImages.contentUris.size
-                val includedLabel = BotPdfPageHelper.formatPageList(exportedImages.includedPages)
-                val exportSummaryLabel = "$imgCount JPG image${if (imgCount == 1) "" else "s"} (pages $includedLabel)"
-                _state.update { it.copy(lastSlicedPdfName = exportSummaryLabel) }
-                appendLog(
-                    "Exported $exportSummaryLabel (${(exportedImages.totalSizeBytes / 1024L).coerceAtLeast(1L)} KB total). Uploading via Arena.ai + button..."
-                )
-                updateStep(
-                    BotStep.UPLOADING_ARENA_PDF_PAGES,
-                    "Uploading $exportSummaryLabel to Arena.ai..."
-                )
-
-                armPendingAutoUploadUris(exportedImages.contentUris)
-                var allImagesAttached = false
-                try {
-                    // Handles both multi-select <input type="file" multiple> (all images in 1 click)
-                    // and single-select <input type="file"> (automatically repeats '+' click per image)
-                    var attemptsWithoutProgress = 0
-                    val maxTotalRounds = (imgCount * 5).coerceAtLeast(7)
-                    for (round in 0 until maxTotalRounds) {
-                        val beforeCount = pendingAutoUploadCount()
-                        if (beforeCount == 0) {
-                            allImagesAttached = true
-                            break
-                        }
-                        if (attemptsWithoutProgress >= 6) {
-                            break
-                        }
-
-                        ensureBotScriptInjected(arenaWebView)
-                        val skipDirect = attemptsWithoutProgress >= 1
-                        val trigRes = evalBotJson(arenaWebView, "window.__FlowraTtsBot.arenaTriggerFileUpload($skipDirect)")
-                        delay(700L)
-
-                        if (pendingAutoUploadCount() < beforeCount) {
-                            attemptsWithoutProgress = 0
-                            val uploadedSoFar = imgCount - pendingAutoUploadCount()
-                            appendLog("Attached $uploadedSoFar/$imgCount page image(s) to Arena.ai...")
-                            if (pendingAutoUploadCount() == 0) {
-                                allImagesAttached = true
+            // Engine 2 Fallback: Arena.ai bottom-left '+' button + WebView onShowFileChooser FileProvider URI queue
+            if (!attachedOk) {
+                appendLog("Switching to Arena.ai + button auto-upload fallback with saved FileProvider URIs...")
+                val uris = readyImages.mapNotNull {
+                    try { Uri.parse(it.contentUri) } catch (_: Exception) { null }
+                }
+                if (uris.isNotEmpty()) {
+                    armPendingAutoUploadUris(uris)
+                    try {
+                        var attemptsWithoutProgress = 0
+                        val maxTotalRounds = (uris.size * 5).coerceAtLeast(7)
+                        for (round in 0 until maxTotalRounds) {
+                            val beforeCount = pendingAutoUploadCount()
+                            if (beforeCount == 0) {
+                                attachedOk = true
                                 break
                             }
-                            delay(850L)
-                            continue
-                        }
+                            if (attemptsWithoutProgress >= 6) break
 
-                        if (trigRes != null && trigRes.optBoolean("clickedPlusButton", false) && trigRes.optDouble("x", 0.0) > 0.0) {
-                            performNativeWebViewTap(arenaWebView, trigRes)
+                            ensureBotScriptInjected(arenaWebView)
+                            val skipDirect = attemptsWithoutProgress >= 1
+                            val trigRes = evalBotJson(arenaWebView, "window.__FlowraTtsBot.arenaTriggerFileUpload($skipDirect)")
                             delay(700L)
-                        }
-                        if (pendingAutoUploadCount() < beforeCount) {
-                            attemptsWithoutProgress = 0
-                            val uploadedSoFar = imgCount - pendingAutoUploadCount()
-                            appendLog("Attached $uploadedSoFar/$imgCount page image(s) to Arena.ai...")
-                            if (pendingAutoUploadCount() == 0) {
-                                allImagesAttached = true
-                                break
-                            }
-                            delay(850L)
-                            continue
-                        }
 
-                        val menuRes = evalBotJson(arenaWebView, "window.__FlowraTtsBot.arenaClickUploadMenuOption()")
-                        delay(750L)
-                        if (pendingAutoUploadCount() < beforeCount) {
-                            attemptsWithoutProgress = 0
-                            val uploadedSoFar = imgCount - pendingAutoUploadCount()
-                            appendLog("Attached $uploadedSoFar/$imgCount page image(s) to Arena.ai...")
-                            if (pendingAutoUploadCount() == 0) {
-                                allImagesAttached = true
-                                break
-                            }
-                            delay(850L)
-                            continue
-                        }
-
-                        if (menuRes != null && menuRes.optDouble("x", 0.0) > 0.0) {
-                            appendLog("Retrying Arena.ai image upload menu with native touch tap...")
-                            performNativeWebViewTap(arenaWebView, menuRes)
-                            delay(850L)
                             if (pendingAutoUploadCount() < beforeCount) {
                                 attemptsWithoutProgress = 0
-                                val uploadedSoFar = imgCount - pendingAutoUploadCount()
-                                appendLog("Attached $uploadedSoFar/$imgCount page image(s) to Arena.ai...")
                                 if (pendingAutoUploadCount() == 0) {
-                                    allImagesAttached = true
+                                    attachedOk = true
                                     break
                                 }
                                 delay(850L)
                                 continue
                             }
+
+                            if (trigRes != null && trigRes.optBoolean("clickedPlusButton", false) && trigRes.optDouble("x", 0.0) > 0.0) {
+                                ensureTabFocusedForTouch(webViewManager, arenaTabId)
+                                performNativeWebViewTap(arenaWebView, trigRes)
+                                delay(700L)
+                            }
+                            if (pendingAutoUploadCount() < beforeCount) {
+                                attemptsWithoutProgress = 0
+                                if (pendingAutoUploadCount() == 0) {
+                                    attachedOk = true
+                                    break
+                                }
+                                delay(850L)
+                                continue
+                            }
+
+                            val menuRes = evalBotJson(arenaWebView, "window.__FlowraTtsBot.arenaClickUploadMenuOption()")
+                            delay(750L)
+                            if (pendingAutoUploadCount() < beforeCount) {
+                                attemptsWithoutProgress = 0
+                                if (pendingAutoUploadCount() == 0) {
+                                    attachedOk = true
+                                    break
+                                }
+                                delay(850L)
+                                continue
+                            }
+
+                            if (menuRes != null && menuRes.optDouble("x", 0.0) > 0.0) {
+                                ensureTabFocusedForTouch(webViewManager, arenaTabId)
+                                performNativeWebViewTap(arenaWebView, menuRes)
+                                delay(850L)
+                                if (pendingAutoUploadCount() < beforeCount) {
+                                    attemptsWithoutProgress = 0
+                                    if (pendingAutoUploadCount() == 0) {
+                                        attachedOk = true
+                                        break
+                                    }
+                                    delay(850L)
+                                    continue
+                                }
+                            }
+
+                            attemptsWithoutProgress++
+                            delay(500L)
                         }
-
-                        attemptsWithoutProgress++
-                        delay(500L)
-                    }
-                    if (pendingAutoUploadCount() == 0) {
-                        allImagesAttached = true
-                    }
-                } finally {
-                    if (!allImagesAttached) {
-                        clearPendingAutoUploadUris()
+                        if (pendingAutoUploadCount() == 0) {
+                            attachedOk = true
+                        }
+                    } finally {
+                        if (!attachedOk) {
+                            clearPendingAutoUploadUris()
+                        }
                     }
                 }
-
-                if (!allImagesAttached) {
-                    val remaining = pendingAutoUploadCount()
-                    failBot("Exported $exportSummaryLabel, but could not attach all images via Arena.ai's + button ($remaining left).")
-                    return
-                }
-
-                appendLog("All $imgCount page image(s) attached to Arena.ai! Waiting for image previews to finish uploading...")
-                val quotedFirstName = JSONObject.quote(exportedImages.displayNames.firstOrNull() ?: "video_")
-                for (attTick in 0 until 35) {
-                    delay(800L)
-                    val attSt = evalBotJson(arenaWebView, "window.__FlowraTtsBot.arenaInspectAttachment($quotedFirstName)")
-                    val previewCount = attSt?.optInt("imagePreviewCount", 0) ?: 0
-                    val hasAtt = attSt?.optBoolean("hasAttachment", false) == true
-                    val isUploading = attSt?.optBoolean("isUploading", false) == true
-                    if (!isUploading && (previewCount >= imgCount || (hasAtt && attTick >= 3))) {
-                        break
-                    }
-                    if (!isUploading && attTick >= 6) {
-                        break
-                    }
-                }
-                delay(800L)
-                uploadedImagesSummary = " + $exportSummaryLabel"
-                appendLog("Uploaded $exportSummaryLabel cleanly to Arena.ai!")
             }
+
+            if (!attachedOk) {
+                failBot("Saved $exportSummaryLabel in Arena Page Images folder, but Arena.ai did not accept the image upload.")
+                return
+            }
+
+            appendLog("All $imgCount page image(s) attached to Arena.ai! Waiting for upload previews to stabilize...")
+            for (attTick in 0 until 28) {
+                delay(750L)
+                val attSt = evalBotJson(arenaWebView, "window.__FlowraTtsBot.arenaInspectAttachment($quotedFirstName)")
+                val previewCount = attSt?.optInt("imagePreviewCount", 0) ?: 0
+                val hasAtt = attSt?.optBoolean("hasAttachment", false) == true
+                val isUploading = attSt?.optBoolean("isUploading", false) == true
+                if (!isUploading && (previewCount >= imgCount || (hasAtt && attTick >= 3))) {
+                    break
+                }
+                if (!isUploading && attTick >= 6) {
+                    break
+                }
+            }
+            delay(750L)
+            uploadedImagesSummary = " + $exportSummaryLabel"
+            appendLog("Uploaded $exportSummaryLabel cleanly to Arena.ai!")
         } else if (currentState.hasSelectedPdf) {
-            appendLog("No PDF page numbers noted for this video; skipping page image upload to Arena.ai.")
+            appendLog("No PDF page numbers noted and Arena Page Images folder is empty; continuing without page images.")
         }
 
         // Step 25: Tap Send in Arena.ai once pasting & page image uploads are complete
@@ -2192,6 +2583,7 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                         break
                     }
                     if (sendRes.optDouble("x", 0.0) > 0.0) {
+                        ensureTabFocusedForTouch(webViewManager, arenaTabId)
                         performNativeWebViewTap(arenaWebView, sendRes)
                         delay(800L)
                         val postNative = evalBotJson(arenaWebView, "window.__FlowraTtsBot.arenaInspectState($safeModel)")
@@ -2217,12 +2609,15 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                 isRunning = false,
                 isWatchingClaude = false,
                 currentStep = BotStep.COMPLETED_VIDEO_1,
+                resumeCheckpoint = BotCheckpoint.NONE,
+                pausedAtStepLabel = "",
                 completedCount = it.completedCount + 1,
                 statusMessage = finalSummary,
                 errorMessage = null
             )
         }
         webViewManager.reapplyActiveTabVisibility()
+        syncBackgroundKeepAlive(webViewManager)
     }
 
     private suspend fun runActionWithVerifiedTransition(
@@ -2306,6 +2701,16 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                 val pasteTime = SystemClock.uptimeMillis()
                 webView.dispatchKeyEvent(KeyEvent(pasteTime, pasteTime, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_PASTE, 0))
                 webView.dispatchKeyEvent(KeyEvent(pasteTime, pasteTime + 20, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_PASTE, 0))
+            } catch (_: Exception) {
+            }
+        }
+
+    private suspend fun performNativeEnterKey(webView: WebView) =
+        withContext(Dispatchers.Main.immediate) {
+            try {
+                val now = SystemClock.uptimeMillis()
+                webView.dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER, 0))
+                webView.dispatchKeyEvent(KeyEvent(now, now + 25, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER, 0))
             } catch (_: Exception) {
             }
         }
@@ -2402,6 +2807,7 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                 errorMessage = reason
             )
         }
+        syncBackgroundKeepAlive()
     }
 
     private fun appendLog(message: String, isError: Boolean = false) {

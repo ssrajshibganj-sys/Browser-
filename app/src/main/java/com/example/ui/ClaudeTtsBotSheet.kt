@@ -1,6 +1,9 @@
 package com.example.ui
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -9,9 +12,11 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
@@ -20,22 +25,29 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.wrapContentWidth
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AddPhotoAlternate
+import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.DragIndicator
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SmartToy
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.UploadFile
@@ -63,7 +75,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -75,12 +90,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.example.bot.ArenaPageImageItem
 import com.example.bot.BotStep
 import com.example.bot.ClaudeTtsBotState
 import com.example.bot.TOTAL_BOT_STEPS
 import com.example.ui.theme.ChromeEmeraldShield
 import com.example.ui.theme.ChromeErrorRed
 import com.example.ui.theme.JetBrainsMonoFont
+import java.io.File
 import kotlin.math.roundToInt
 
 private data class PipelineStepDisplay(
@@ -102,7 +119,7 @@ private val FULL_PIPELINE_STEPS = listOf(
     PipelineStepDisplay(17, 18, "9. Upload WAV & 'Do same as before'", "Auto-uploads audio, sends prompt & waits for SRT/JSON"),
     PipelineStepDisplay(19, 19, "10. Open & Copy full SRT/JSON", "Opens WORD_TIMING/SRT & saves it in Bot section below"),
     PipelineStepDisplay(20, 22, "11. Arena.ai -> New Chat + claude-sonnet-5.6", "Opens fresh New Chat & selects </> Code + claude-sonnet-5.6"),
-    PipelineStepDisplay(23, 25, "12. Paste SRT/JSON + Main Prompt + Page Images", "Pastes SRT/JSON + Main Prompt, converts PDF pages to JPG images & sends")
+    PipelineStepDisplay(23, 25, "12. Paste SRT/JSON + Main Prompt + Page Images", "Pastes SRT/JSON + Main Prompt, uploads JPGs from Arena Page Images Folder & sends")
 )
 
 private const val BOT_HUD_PREFS = "flowra_bot_hud_prefs"
@@ -287,10 +304,12 @@ fun ClaudeTtsBotSheet(
     onArenaMainPromptChange: (String) -> Unit,
     onDetectedVideoPagesSpecChange: (String) -> Unit,
     onArenaAutoSendChange: (Boolean) -> Unit,
-    onRunArenaWithLastOutput: () -> Unit,
-    onRunFullBot: () -> Unit,
-    onRunWithCustomScript: (String) -> Unit,
-    onRunGeminiWithLastAudio: () -> Unit,
+    onPrepareArenaImages: () -> Unit,
+    onAddManualArenaImages: () -> Unit,
+    onRemoveArenaImage: (String) -> Unit,
+    onClearArenaImages: () -> Unit,
+    onRunFullBot: (forceRestartFromStep1: Boolean) -> Unit,
+    onCapturedScriptChange: (String) -> Unit,
     onStopBot: () -> Unit,
     onResetBot: () -> Unit,
     onCopyText: (label: String, text: String) -> Unit,
@@ -326,12 +345,18 @@ fun ClaudeTtsBotSheet(
                         modifier = Modifier
                             .size(38.dp)
                             .clip(RoundedCornerShape(12.dp))
-                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.15f))
+                            .background(
+                                if (state.isBusy) {
+                                    ChromeEmeraldShield.copy(alpha = 0.2f)
+                                } else {
+                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.15f)
+                                }
+                            )
                     ) {
                         Icon(
                             imageVector = Icons.Default.SmartToy,
                             contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
+                            tint = if (state.isBusy) ChromeEmeraldShield else MaterialTheme.colorScheme.primary,
                             modifier = Modifier.size(22.dp)
                         )
                     }
@@ -344,7 +369,7 @@ fun ClaudeTtsBotSheet(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "Video ${state.videoNumber} · ${state.targetVoiceName} · ${state.arenaTargetModel} · v9",
+                            text = "Video ${state.videoNumber} · ${state.targetVoiceName} · ${state.arenaTargetModel} · v10",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -655,33 +680,6 @@ fun ClaudeTtsBotSheet(
                                     .testTag("arena_main_prompt_input")
                             )
 
-                            // Auto-detected PDF pages from Claude script (converted to JPG images & uploaded via Arena.ai '+' before Send)
-                            Text(
-                                text = "PDF Page Images for Arena.ai (Auto-noted from Claude)",
-                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold)
-                            )
-                            OutlinedTextField(
-                                value = state.detectedVideoPagesSpec,
-                                onValueChange = onDetectedVideoPagesSpecChange,
-                                enabled = !state.isBusy,
-                                singleLine = true,
-                                placeholder = {
-                                    Text("Auto-detected pages exported as JPG images (e.g. 1-4 or 2, 5-7)")
-                                },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("arena_video_pages_input")
-                            )
-                            if (state.lastSlicedPdfName.isNotBlank()) {
-                                Text(
-                                    text = "Last exported images: ${state.lastSlicedPdfName}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = ChromeEmeraldShield,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -693,7 +691,7 @@ fun ClaudeTtsBotSheet(
                                         style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium)
                                     )
                                     Text(
-                                        text = "Automatically tap Send after pasting SRT/JSON + Main Prompt",
+                                        text = "Automatically tap Send after pasting SRT/JSON + Main Prompt + Page Images",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -706,29 +704,171 @@ fun ClaudeTtsBotSheet(
                                     modifier = Modifier.testTag("arena_auto_send_switch")
                                 )
                             }
+                        }
+                    }
 
-                            if (state.geminiOutputText.isNotBlank()) {
-                                OutlinedButton(
-                                    onClick = {
-                                        onRunArenaWithLastOutput()
-                                        onDismiss()
-                                    },
-                                    enabled = !state.isBusy,
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(44.dp)
-                                        .testTag("bot_send_to_arena_button")
+                    // 1.85. Dedicated Arena Page Images Folder (stores converted PDF page JPGs & uploads them directly to Arena.ai)
+                    val arenaImagesCount = state.arenaPageImages.size
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = if (arenaImagesCount > 0) {
+                            ChromeEmeraldShield.copy(alpha = 0.08f)
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerLow
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(
+                                width = 1.dp,
+                                color = if (arenaImagesCount > 0) {
+                                    ChromeEmeraldShield.copy(alpha = 0.55f)
+                                } else {
+                                    MaterialTheme.colorScheme.outlineVariant
+                                },
+                                shape = RoundedCornerShape(16.dp)
+                            )
+                            .testTag("arena_page_images_section")
+                    ) {
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.padding(14.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.weight(1f)
                                 ) {
-                                    Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Send Last SRT/JSON + Main Prompt to Arena", fontWeight = FontWeight.SemiBold)
+                                    Icon(
+                                        imageVector = Icons.Default.Image,
+                                        contentDescription = null,
+                                        tint = if (arenaImagesCount > 0) ChromeEmeraldShield else MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Column {
+                                        Text(
+                                            text = "Arena Page Images Folder",
+                                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+                                        )
+                                        Text(
+                                            text = "PDF pages saved here as JPGs & auto-uploaded to Arena.ai",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                 }
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (arenaImagesCount > 0) "$arenaImagesCount JPG Ready" else "Auto / Empty",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = if (arenaImagesCount > 0) {
+                                        ChromeEmeraldShield
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
+                                )
+                            }
+
+                            OutlinedTextField(
+                                value = state.detectedVideoPagesSpec,
+                                onValueChange = onDetectedVideoPagesSpecChange,
+                                enabled = !state.isBusy,
+                                singleLine = true,
+                                label = { Text("PDF Page Numbers (Auto-noted from Claude)") },
+                                placeholder = {
+                                    Text("e.g. 1-4 or 2, 5-7")
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("arena_video_pages_input")
+                            )
+
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                OutlinedButton(
+                                    onClick = onPrepareArenaImages,
+                                    enabled = state.hasSelectedPdf &&
+                                        state.detectedVideoPagesSpec.isNotBlank() &&
+                                        !state.isBusy,
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(38.dp)
+                                        .testTag("bot_extract_arena_images_button")
+                                ) {
+                                    Icon(Icons.Default.AutoFixHigh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(5.dp))
+                                    Text("Extract JPGs", maxLines = 1, style = MaterialTheme.typography.labelMedium)
+                                }
+                                OutlinedButton(
+                                    onClick = onAddManualArenaImages,
+                                    enabled = !state.isBusy,
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(38.dp)
+                                        .testTag("bot_add_arena_images_button")
+                                ) {
+                                    Icon(Icons.Default.AddPhotoAlternate, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(5.dp))
+                                    Text("Add Image", maxLines = 1, style = MaterialTheme.typography.labelMedium)
+                                }
+                                if (arenaImagesCount > 0) {
+                                    IconButton(
+                                        onClick = onClearArenaImages,
+                                        enabled = !state.isBusy,
+                                        modifier = Modifier
+                                            .size(38.dp)
+                                            .testTag("bot_clear_arena_images_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.DeleteSweep,
+                                            contentDescription = "Clear Arena images",
+                                            tint = ChromeErrorRed,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                            }
+
+                            if (state.arenaPageImages.isNotEmpty()) {
+                                LazyRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    items(
+                                        items = state.arenaPageImages,
+                                        key = { it.filePath }
+                                    ) { imageItem ->
+                                        ArenaPageImageThumbCard(
+                                            item = imageItem,
+                                            enabled = !state.isBusy,
+                                            onRemove = { onRemoveArenaImage(imageItem.filePath) }
+                                        )
+                                    }
+                                }
+                            } else {
+                                Text(
+                                    text = "When Claude lists page numbers for Video ${state.videoNumber}, the bot automatically saves those PDF pages here as JPG images and uploads them directly into Arena.ai.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                             }
                         }
                     }
 
-                    // 2. Single Unified Primary Action: Run Full Bot / Stop Running Bot
+                    // 2. ONE Single Unified Primary Action: Run Full Bot / Resume Bot / Stop Bot
                     if (state.isBusy) {
                         Button(
                             onClick = onStopBot,
@@ -736,17 +876,74 @@ fun ClaudeTtsBotSheet(
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(50.dp)
+                                .height(52.dp)
                                 .testTag("bot_stop_button")
                         ) {
                             Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(20.dp))
                             Spacer(modifier = Modifier.width(8.dp))
                             Text("Stop Running Bot", fontWeight = FontWeight.Bold)
                         }
+                    } else if (state.hasResumeCheckpoint) {
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Button(
+                                onClick = {
+                                    onRunFullBot(false)
+                                    onDismiss()
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = ChromeEmeraldShield),
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(52.dp)
+                                    .testTag("bot_run_full_button")
+                            ) {
+                                Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "Resume Bot (${state.resumeCheckpoint.shortLabel})",
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = "Saved checkpoint: ${state.pausedAtStepLabel.ifBlank { state.resumeCheckpoint.shortLabel }}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                OutlinedButton(
+                                    onClick = {
+                                        onRunFullBot(true)
+                                        onDismiss()
+                                    },
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    modifier = Modifier
+                                        .height(34.dp)
+                                        .testTag("bot_restart_step1_button")
+                                ) {
+                                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(14.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("Start Step 1", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                        }
                     } else {
                         Button(
                             onClick = {
-                                onRunFullBot()
+                                onRunFullBot(false)
                                 onDismiss()
                             },
                             shape = RoundedCornerShape(14.dp),
@@ -901,33 +1098,14 @@ fun ClaudeTtsBotSheet(
                                 }
                             }
 
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            Button(
+                                onClick = { onCopyText("Word-Timing JSON", state.geminiOutputText) },
+                                enabled = state.geminiOutputText.isNotBlank(),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Button(
-                                    onClick = { onCopyText("Word-Timing JSON", state.geminiOutputText) },
-                                    enabled = state.geminiOutputText.isNotBlank(),
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Copy JSON")
-                                }
-                                if (state.downloadedAudioUri.isNotBlank()) {
-                                    OutlinedButton(
-                                        onClick = {
-                                            onRunGeminiWithLastAudio()
-                                            onDismiss()
-                                        },
-                                        enabled = !state.isBusy,
-                                        modifier = Modifier.weight(1f)
-                                    ) {
-                                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
-                                        Spacer(modifier = Modifier.width(4.dp))
-                                        Text("Run Gemini", maxLines = 1)
-                                    }
-                                }
+                                Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Copy JSON")
                             }
                         }
                     }
@@ -1006,46 +1184,33 @@ fun ClaudeTtsBotSheet(
                         }
                     }
 
-                    // 6. Captured Script Preview / Manual Re-run
+                    // 6. Captured Script Preview (used automatically by the single Run/Resume Full Bot button)
                     Text(
                         text = "Captured Claude Script (${state.scriptWordCount} words)",
                         style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
                     )
                     OutlinedTextField(
                         value = editableScript,
-                        onValueChange = { editableScript = it },
+                        onValueChange = {
+                            editableScript = it
+                            onCapturedScriptChange(it)
+                        },
+                        enabled = !state.isBusy,
                         placeholder = {
-                            Text("Script copied from Claude will appear here (or paste manually to run AI Studio + Gemini).")
+                            Text("Script copied from Claude will appear here (saved automatically for Resume).")
                         },
                         minLines = 3,
                         maxLines = 6,
                         modifier = Modifier.fillMaxWidth()
                     )
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    OutlinedButton(
+                        onClick = { onCopyText("Script", editableScript) },
+                        enabled = editableScript.isNotBlank(),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        OutlinedButton(
-                            onClick = { onCopyText("Script", editableScript) },
-                            enabled = editableScript.isNotBlank(),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Copy")
-                        }
-                        Button(
-                            onClick = {
-                                onRunWithCustomScript(editableScript)
-                                onDismiss()
-                            },
-                            enabled = editableScript.isNotBlank() && !state.isBusy,
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Run Pipeline")
-                        }
+                        Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Copy Script")
                     }
 
                     // 7. Reserved Video 2 Trigger Slot
@@ -1165,5 +1330,122 @@ private fun TabLinkCard(
                 modifier = Modifier.size(14.dp)
             )
         }
+    }
+}
+
+@Composable
+private fun ArenaPageImageThumbCard(
+    item: ArenaPageImageItem,
+    enabled: Boolean,
+    onRemove: () -> Unit
+) {
+    val thumbBitmap: Bitmap? = remember(item.filePath, item.sizeBytes) {
+        decodeThumbBitmap(item.filePath, reqSizePx = 220)
+    }
+    val sizeKb = ((item.sizeBytes + 1023L) / 1024L).coerceAtLeast(1L)
+    val badgeText = if (item.pageNumber > 0) "P${item.pageNumber}" else "IMG"
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surface,
+        modifier = Modifier
+            .width(82.dp)
+            .border(
+                width = 1.dp,
+                color = ChromeEmeraldShield.copy(alpha = 0.45f),
+                shape = RoundedCornerShape(12.dp)
+            )
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(82.dp)
+                    .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+            ) {
+                if (thumbBitmap != null) {
+                    Image(
+                        bitmap = thumbBitmap.asImageBitmap(),
+                        contentDescription = item.fileName,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Default.Image,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .size(28.dp)
+                            .align(Alignment.Center)
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(4.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(Color.Black.copy(alpha = 0.72f))
+                        .padding(horizontal = 5.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = badgeText,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold
+                        ),
+                        color = Color.White
+                    )
+                }
+                if (enabled) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(3.dp)
+                            .size(20.dp)
+                            .clip(CircleShape)
+                            .background(Color.Black.copy(alpha = 0.72f))
+                            .clickable(onClick = onRemove)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Remove image",
+                            tint = Color.White,
+                            modifier = Modifier.size(12.dp)
+                        )
+                    }
+                }
+            }
+            Text(
+                text = "${sizeKb}KB",
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
+            )
+        }
+    }
+}
+
+private fun decodeThumbBitmap(filePath: String, reqSizePx: Int): Bitmap? {
+    val file = File(filePath)
+    if (!file.exists() || !file.isFile || file.length() <= 0L) return null
+    return try {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(filePath, bounds)
+        val maxDim = maxOf(bounds.outWidth, bounds.outHeight).coerceAtLeast(1)
+        var sample = 1
+        while (maxDim / (sample * 2) >= reqSizePx) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.RGB_565
+        }
+        BitmapFactory.decodeFile(filePath, opts)
+    } catch (_: Exception) {
+        null
     }
 }

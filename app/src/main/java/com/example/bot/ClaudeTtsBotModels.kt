@@ -3,11 +3,36 @@ package com.example.bot
 const val TOTAL_BOT_STEPS = 25
 
 /**
+ * Persistent milestone checkpoints so if the user taps Stop at any point,
+ * tapping "Resume Bot" / "Run Full Bot" continues cleanly from the exact stage
+ * where it left off without losing any step or repeating completed stages.
+ */
+enum class BotCheckpoint(val shortLabel: String) {
+    NONE("Step 1 · Start"),
+    CLAUDE_SENT("Step 3 · Claude Reply"),
+    SCRIPT_CAPTURED("Step 4 · AI Studio TTS"),
+    AUDIO_DOWNLOADED("Step 15 · Gemini SRT"),
+    GEMINI_JSON_COPIED("Step 20 · Arena.ai")
+}
+
+/**
+ * A prepared JPG/PNG image stored inside the app's persistent Arena Page Images folder,
+ * ready to be previewed in the Bot Sheet and uploaded automatically to Arena.ai.
+ */
+data class ArenaPageImageItem(
+    val pageNumber: Int,
+    val fileName: String,
+    val filePath: String,
+    val contentUri: String,
+    val sizeBytes: Long
+)
+
+/**
  * Sequential workflow stages for the full 4-tab Flowra Automation Bot:
  * PDF Folder + Claude Script -> Claude (auto-upload PDF, paste prompt, tap send arrow, copy reply & note page numbers)
  * -> Google AI Studio (Gemini 3.8 Flash TTS, Algenib, Friendly, Pause & Download WAV)
  * -> Google Gemini ("Srt file", auto-upload WAV, "Do same as before", open & copy SRT/JSON)
- * -> Arena.ai (New Chat, Code </> + claude-sonnet-5.6, paste SRT/JSON + Main Prompt, upload sliced PDF pages & Send).
+ * -> Arena.ai (New Chat, Code </> + claude-sonnet-5.6, paste SRT/JSON + Main Prompt, upload Page Images & Send).
  */
 enum class BotStep(val stepNumber: Int, val label: String) {
     IDLE(0, "Ready"),
@@ -36,7 +61,7 @@ enum class BotStep(val stepNumber: Int, val label: String) {
     OPENING_ARENA_NEW_CHAT(21, "Opening New Chat in Arena.ai"),
     SELECTING_ARENA_MODEL(22, "Selecting claude-sonnet-5.6 (Code)"),
     PASTING_ARENA_PROMPT(23, "Pasting SRT/JSON + Main Prompt"),
-    UPLOADING_ARENA_PDF_PAGES(24, "Uploading PDF page images to Arena.ai"),
+    UPLOADING_ARENA_PDF_PAGES(24, "Uploading Page Images to Arena.ai"),
     SENDING_ARENA_PROMPT(25, "Sending prompt in Arena.ai"),
     COMPLETED_VIDEO_1(25, "Complete! Claude -> AI Studio -> Gemini -> Arena done"),
     ERROR(0, "Stopped with error")
@@ -53,6 +78,8 @@ data class ClaudeTtsBotState(
     val isRunning: Boolean = false,
     val isWatchingClaude: Boolean = false,
     val currentStep: BotStep = BotStep.IDLE,
+    val resumeCheckpoint: BotCheckpoint = BotCheckpoint.NONE,
+    val pausedAtStepLabel: String = "",
     val statusMessage: String = "Upload a PDF in PDF Folder & tap Run Full Bot.",
     val targetModelName: String = "Gemini 3.8 Flash TTS",
     val targetModelId: String = "gemini-3.8-flash-tts",
@@ -70,6 +97,8 @@ data class ClaudeTtsBotState(
     val arenaAutoSend: Boolean = true,
     val detectedVideoPagesSpec: String = "",
     val lastSlicedPdfName: String = "",
+    val arenaPageImages: List<ArenaPageImageItem> = emptyList(),
+    val arenaImagesPreparedForSpec: String = "",
     val claudeTabId: Int? = null,
     val aiStudioTabId: Int? = null,
     val geminiTabId: Int? = null,
@@ -90,4 +119,7 @@ data class ClaudeTtsBotState(
 
     val hasSelectedPdf: Boolean
         get() = selectedPdfUri.isNotBlank()
+
+    val hasResumeCheckpoint: Boolean
+        get() = resumeCheckpoint != BotCheckpoint.NONE
 }

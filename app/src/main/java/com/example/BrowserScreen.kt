@@ -175,6 +175,15 @@ fun BrowserScreen(
         }
     }
 
+    val botArenaImagePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            botManager.addManualArenaPageImages(uris)
+            Toast.makeText(context, "Added ${uris.size} image(s) to Arena folder", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     BackHandler(
         enabled = showOverflowMenu ||
             oauthPopupSession != null ||
@@ -655,14 +664,12 @@ fun BrowserScreen(
             onArenaMainPromptChange = { botManager.updateArenaMainPrompt(it) },
             onDetectedVideoPagesSpecChange = { botManager.updateDetectedVideoPagesSpec(it) },
             onArenaAutoSendChange = { botManager.updateArenaAutoSend(it) },
-            onRunArenaWithLastOutput = { botManager.runArenaStageWithLastOutput(webViewManager) },
-            onRunFullBot = { botManager.runFullBot(webViewManager) },
-            onRunWithCustomScript = { script ->
-                botManager.runAiStudioWithScript(webViewManager, script)
-            },
-            onRunGeminiWithLastAudio = {
-                botManager.runGeminiStageWithLastAudio(webViewManager)
-            },
+            onPrepareArenaImages = { botManager.prepareArenaPageImagesNow() },
+            onAddManualArenaImages = { botArenaImagePickerLauncher.launch(arrayOf("image/*")) },
+            onRemoveArenaImage = { botManager.removeArenaPageImage(it) },
+            onClearArenaImages = { botManager.clearArenaPageImages() },
+            onRunFullBot = { forceRestart -> botManager.runFullBot(webViewManager, forceRestart) },
+            onCapturedScriptChange = { botManager.updateCapturedScript(it) },
             onStopBot = { botManager.stopBot() },
             onResetBot = { botManager.resetBot() },
             onCopyText = { label, text ->

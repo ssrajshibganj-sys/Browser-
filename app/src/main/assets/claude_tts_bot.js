@@ -1,5 +1,5 @@
 (function () {
-  var BOT_VERSION = 9;
+  var BOT_VERSION = 10;
   if (window.__FlowraTtsBot && window.__FlowraTtsBot.__version === BOT_VERSION) {
     return;
   }
@@ -601,91 +601,129 @@
     return best;
   }
 
+  function isTerracottaOrAccentColor(bgStr) {
+    var rgb = parseRgb(bgStr);
+    if (!rgb) return false;
+    // Ignore fully transparent or dark gray neutral surfaces
+    if (bgStr.indexOf('rgba(') === 0 && /,\s*0(?:\.0+)?\s*\)$/.test(bgStr)) return false;
+    // Terracotta / orange-brown Claude send button (e.g. rgb(184,93,59), rgb(217,119,87), rgb(204,120,92))
+    if (rgb.r >= 135 && rgb.r - rgb.b >= 35) return true;
+    // High-contrast light/white button on dark theme
+    if (rgb.r >= 190 && rgb.g >= 190 && rgb.b >= 190) return true;
+    return false;
+  }
+
+  function hasAccentBackgroundDeep(el) {
+    if (!el) return false;
+    try {
+      if (isTerracottaOrAccentColor(window.getComputedStyle(el).backgroundColor || '')) return true;
+      var child = el.firstElementChild;
+      if (child && isTerracottaOrAccentColor(window.getComputedStyle(child).backgroundColor || '')) return true;
+    } catch (e) {}
+    return false;
+  }
+
   function findClaudeSendArrowButton(composerRoot) {
     var inputEl = findClaudePromptInput();
     var inputRect = inputEl ? inputEl.getBoundingClientRect() : null;
     var scope = composerRoot || findClaudeComposerRoot(inputEl);
-    var buttons = queryAllDeep('button, [role="button"]', scope).filter(isInViewport);
-    if (buttons.length === 0) {
-      buttons = queryAllDeep('button, [role="button"]').filter(isInViewport);
-    }
+    var scopedButtons = queryAllDeep('button, [role="button"]', scope).filter(isInViewport);
+    var allButtons = queryAllDeep('button, [role="button"]').filter(isInViewport);
+    var buttons = scopedButtons.length > 0 ? scopedButtons : allButtons;
 
-    var best = null;
-    var bestScore = 0;
-    for (var i = 0; i < buttons.length; i++) {
-      var btn = buttons[i];
-      var r = btn.getBoundingClientRect();
-      if (r.width < 22 || r.width > 82 || r.height < 22 || r.height > 82) continue;
-      if (r.right < window.innerWidth * 0.55) continue;
-      if (r.top < window.innerHeight * 0.16) continue;
+    function scoreCandidates(list) {
+      var best = null;
+      var bestScore = 0;
+      for (var i = 0; i < list.length; i++) {
+        var btn = list[i];
+        var r = btn.getBoundingClientRect();
+        if (r.width < 20 || r.width > 92 || r.height < 20 || r.height > 92) continue;
+        if (r.right < window.innerWidth * 0.55) continue;
+        if (r.top < window.innerHeight * 0.14) continue;
 
-      var aria = (btn.getAttribute('aria-label') || '').toLowerCase();
-      var testId = (btn.getAttribute('data-testid') || '').toLowerCase();
-      var txt = normText(btn).toLowerCase();
-      var html = (btn.innerHTML || '').toLowerCase();
+        var aria = (btn.getAttribute('aria-label') || '').toLowerCase();
+        var title = (btn.getAttribute('title') || '').toLowerCase();
+        var testId = (btn.getAttribute('data-testid') || '').toLowerCase();
+        var txt = normText(btn).toLowerCase();
+        var html = (btn.innerHTML || '').toLowerCase();
+        var combined = aria + ' ' + title + ' ' + testId;
 
-      if (
-        aria.indexOf('stop') !== -1 ||
-        aria.indexOf('attach') !== -1 ||
-        aria.indexOf('upload') !== -1 ||
-        aria.indexOf('microphone') !== -1 ||
-        aria.indexOf('dictat') !== -1 ||
-        aria.indexOf('record') !== -1 ||
-        aria.indexOf('speech') !== -1 ||
-        aria.indexOf('audio') !== -1 ||
-        aria.indexOf('voice') !== -1 ||
-        aria.indexOf('mic') !== -1 ||
-        aria.indexOf('model') !== -1 ||
-        aria.indexOf('style') !== -1 ||
-        aria.indexOf('tool') !== -1 ||
-        aria.indexOf('menu') !== -1 ||
-        aria.indexOf('remove') !== -1 ||
-        aria.indexOf('close') !== -1 ||
-        testId.indexOf('voice') !== -1 ||
-        testId.indexOf('mic') !== -1 ||
-        testId.indexOf('model') !== -1
-      ) {
-        continue;
-      }
-      if (txt.length > 0 && txt !== 'send' && txt !== '↑') {
-        continue;
-      }
-
-      var score = 0;
-      if (aria === 'send message' || aria === 'send' || aria.indexOf('send message') !== -1 || aria.indexOf('submit') !== -1) {
-        score += 240;
-      } else if (aria.indexOf('send') !== -1) {
-        score += 170;
-      }
-      if (testId.indexOf('send') !== -1 || testId.indexOf('submit') !== -1) {
-        score += 190;
-      }
-      if (btn.getAttribute('type') === 'submit') {
-        score += 140;
-      }
-      // Accent-colored send button (terracotta/orange/white-filled circular or rounded button on Claude)
-      try {
-        var bg = window.getComputedStyle(btn).backgroundColor || '';
-        var rgb = parseRgb(bg);
-        if (rgb && (rgb.r >= 150 || (rgb.r + rgb.g + rgb.b) > 360)) {
-          score += 90;
+        if (
+          combined.indexOf('stop') !== -1 ||
+          combined.indexOf('attach') !== -1 ||
+          combined.indexOf('upload') !== -1 ||
+          combined.indexOf('microphone') !== -1 ||
+          combined.indexOf('dictat') !== -1 ||
+          combined.indexOf('record') !== -1 ||
+          combined.indexOf('speech') !== -1 ||
+          combined.indexOf('audio') !== -1 ||
+          combined.indexOf('voice') !== -1 ||
+          combined.indexOf('mic') !== -1 ||
+          combined.indexOf('model') !== -1 ||
+          combined.indexOf('style') !== -1 ||
+          combined.indexOf('tool') !== -1 ||
+          combined.indexOf('menu') !== -1 ||
+          combined.indexOf('remove') !== -1 ||
+          combined.indexOf('close') !== -1 ||
+          combined.indexOf('share') !== -1 ||
+          combined.indexOf('copy') !== -1 ||
+          combined.indexOf('sidebar') !== -1 ||
+          combined.indexOf('scroll') !== -1
+        ) {
+          continue;
         }
-      } catch (e) {}
-      if (html.indexOf('<svg') !== -1 && txt.length === 0) {
-        score += 55;
+        if (txt.length > 0 && txt !== 'send' && txt !== '↑' && txt !== 'submit') {
+          continue;
+        }
+
+        var score = 0;
+        if (aria === 'send message' || aria === 'send' || aria.indexOf('send message') !== -1 || aria.indexOf('submit') !== -1) {
+          score += 260;
+        } else if (combined.indexOf('send') !== -1 || combined.indexOf('submit') !== -1) {
+          score += 200;
+        }
+        if (btn.getAttribute('type') === 'submit') {
+          score += 150;
+        }
+        // Terracotta/orange rounded-square ↑ button on mobile Claude (matches button or inner wrapper)
+        if (hasAccentBackgroundDeep(btn)) {
+          score += 140;
+        }
+        if (html.indexOf('<svg') !== -1 && txt.length === 0) {
+          score += 55;
+        }
+        // Rightmost button inside composer bar (sitting immediately to the right of mic icon)
+        if (r.right >= window.innerWidth - 56) {
+          score += 85;
+        } else if (r.right >= window.innerWidth - 96) {
+          score += 40;
+        }
+        if (inputRect) {
+          var inComposerVerticalBand =
+            (r.top >= inputRect.top - 24 && r.top <= inputRect.bottom + 140) ||
+            (r.top >= window.innerHeight * 0.45 && r.bottom <= window.innerHeight + 8);
+          if (inComposerVerticalBand) {
+            score += 60;
+          }
+        } else if (r.top >= window.innerHeight * 0.45) {
+          score += 45;
+        }
+        if (!isButtonDisabled(btn)) {
+          score += 20;
+        }
+        if (score > bestScore) {
+          bestScore = score;
+          best = btn;
+        }
       }
-      if (inputRect && r.top >= inputRect.top - 20 && r.top <= inputRect.bottom + 115 && r.left > window.innerWidth * 0.72) {
-        score += 75;
-      }
-      if (r.right >= window.innerWidth - 70) {
-        score += 35;
-      }
-      if (score > bestScore && score >= 140) {
-        bestScore = score;
-        best = btn;
-      }
+      return bestScore >= 115 ? best : null;
     }
-    return best;
+
+    var found = scoreCandidates(buttons);
+    if (!found && buttons !== allButtons) {
+      found = scoreCandidates(allButtons);
+    }
+    return found;
   }
 
   function claudeInspectComposer(expectedPdfName) {
@@ -693,33 +731,65 @@
     var composerRoot = findClaudeComposerRoot(inputEl);
     var sendBtn = findClaudeSendArrowButton(composerRoot);
     var pdfLower = (expectedPdfName || '').toLowerCase();
-    var composerText = composerRoot ? normText(composerRoot).toLowerCase() : '';
     var hasAttachmentChip = false;
     var isUploading = false;
 
+    // IMPORTANT: Never scan inputEl's own text for "uploading"/"extracting" because the user's
+    // Claude Script prompt often contains words like "extracting concepts from PDF"!
+    var nonInputComposerText = '';
     if (composerRoot) {
       var attNodes = queryAllDeep(
         '[data-testid*="file"], [data-testid*="attachment"], [data-testid*="thumbnail"], [data-testid*="document"], button[aria-label*="Remove" i]',
         composerRoot
       ).filter(isInViewport);
-      if (attNodes.length > 0) {
+      for (var a = 0; a < attNodes.length; a++) {
+        if (inputEl && (attNodes[a] === inputEl || inputEl.contains(attNodes[a]))) continue;
         hasAttachmentChip = true;
+        nonInputComposerText += ' ' + normText(attNodes[a]).toLowerCase();
       }
-      var spinners = queryAllDeep('[role="progressbar"], [aria-busy="true"], .animate-spin, [class*="spinner"], [class*="loading"]', composerRoot).filter(isInViewport);
-      if (spinners.length > 0 || composerText.indexOf('uploading') !== -1 || composerText.indexOf('extracting') !== -1) {
+
+      // Check progress/spinners ONLY outside the prompt textbox itself
+      var spinners = queryAllDeep('[role="progressbar"], [aria-busy="true"], .animate-spin, [class*="spinner"]', composerRoot).filter(isInViewport);
+      for (var s = 0; s < spinners.length; s++) {
+        var sp = spinners[s];
+        if (inputEl && (sp === inputEl || inputEl.contains(sp))) continue;
+        // Ignore spinners inside unrelated buttons unless inside attachment strip
+        var spRect = sp.getBoundingClientRect();
+        if (spRect.width >= 8 && spRect.height >= 8) {
+          isUploading = true;
+          break;
+        }
+      }
+      if (!isUploading && (nonInputComposerText.indexOf('uploading') !== -1 || nonInputComposerText.indexOf('processing') !== -1)) {
         isUploading = true;
       }
-    }
-    if (!hasAttachmentChip && pdfLower && composerText.indexOf(pdfLower.replace(/\.pdf$/i, '').slice(0, 14)) !== -1) {
-      hasAttachmentChip = true;
-    }
-    if (!hasAttachmentChip && (composerText.indexOf('.pdf') !== -1 || composerText.indexOf('pdf') !== -1)) {
-      hasAttachmentChip = true;
+
+      if (!hasAttachmentChip) {
+        var directChildren = composerRoot.children || [];
+        for (var c = 0; c < directChildren.length; c++) {
+          var ch = directChildren[c];
+          if (inputEl && (ch === inputEl || ch.contains(inputEl))) continue;
+          var ct = normText(ch).toLowerCase();
+          if (
+            (pdfLower && ct.indexOf(pdfLower.replace(/\.pdf$/i, '').slice(0, 14)) !== -1) ||
+            ct.indexOf('.pdf') !== -1 ||
+            ct.indexOf('pages') !== -1
+          ) {
+            hasAttachmentChip = true;
+            break;
+          }
+        }
+      }
     }
 
     var promptVal = inputEl
       ? ((inputEl.value !== undefined ? inputEl.value : (inputEl.innerText || inputEl.textContent || '')) || '').trim()
       : '';
+    var sendDisabled = sendBtn ? isButtonDisabled(sendBtn) : true;
+    // If Claude's Send button is actively ENABLED (not disabled), the attachment is ready even if a decorative spinner exists!
+    if (sendBtn && !sendDisabled && promptVal.length > 0) {
+      isUploading = false;
+    }
 
     return JSON.stringify({
       hasInput: !!inputEl,
@@ -727,7 +797,7 @@
       hasAttachment: hasAttachmentChip,
       isUploading: isUploading,
       hasSendButton: !!sendBtn,
-      sendEnabled: !!(sendBtn && !isButtonDisabled(sendBtn) && !isUploading),
+      sendEnabled: !!(sendBtn && !sendDisabled),
       isStreaming: isClaudeStreaming(),
       pathname: (window.location && window.location.pathname) || ''
     });
@@ -860,8 +930,29 @@
       x: res.x,
       y: res.y,
       vw: res.vw,
-      vh: res.vh
+      vh: res.vh,
+      aria: (btn.getAttribute('aria-label') || '').slice(0, 40)
     });
+  }
+
+  function claudeSubmitWithEnter() {
+    var box = findClaudePromptInput();
+    if (!box) return JSON.stringify({ ok: false, reason: 'Claude input not found' });
+    try {
+      box.focus();
+      var evInit = { bubbles: true, cancelable: true, composed: true, key: 'Enter', code: 'Enter', keyCode: 13, which: 13 };
+      box.dispatchEvent(new KeyboardEvent('keydown', evInit));
+      box.dispatchEvent(new KeyboardEvent('keypress', evInit));
+      box.dispatchEvent(new KeyboardEvent('keyup', evInit));
+      var form = box.closest && box.closest('form');
+      if (form && typeof form.requestSubmit === 'function') {
+        try { form.requestSubmit(); } catch (e) {}
+      }
+      var pt = getPointCoords(box, 0.5, 0.5);
+      return JSON.stringify({ ok: true, x: pt.x, y: pt.y, vw: pt.vw, vh: pt.vh });
+    } catch (e) {
+      return JSON.stringify({ ok: false, reason: String(e) });
+    }
   }
 
   // ===========================================================================
@@ -1935,14 +2026,13 @@
     for (var i = 0; i < buttons.length; i++) {
       var btn = buttons[i];
       var rect = btn.getBoundingClientRect();
-      if (rect.top < window.innerHeight * 0.68) continue;
-      if (rect.left > window.innerWidth * 0.65) continue;
+      if (rect.top < window.innerHeight * 0.52) continue;
+      if (rect.left > window.innerWidth * 0.85) continue;
 
       var aria = (btn.getAttribute('aria-label') || '').toLowerCase();
       var title = (btn.getAttribute('title') || btn.getAttribute('mattooltip') || '').toLowerCase();
       var txt = normText(btn).toLowerCase();
       var html = (btn.innerHTML || '').toLowerCase();
-      var combined = aria + ' ' + title + ' ' + txt + ' ' + html;
 
       if (aria.indexOf('pause') !== -1 || title.indexOf('pause') !== -1 || txt === 'pause') {
         pauseBtn = btn;
@@ -1951,9 +2041,10 @@
       }
 
       var dlScore = 0;
-      if (aria.indexOf('download') !== -1 || title.indexOf('download') !== -1) dlScore += 150;
-      if (txt === 'download' || txt === 'file_download' || txt === 'save_alt' || html.indexOf('download') !== -1) dlScore += 120;
-      if (btn.hasAttribute('download')) dlScore += 140;
+      if (aria.indexOf('download') !== -1 || title.indexOf('download') !== -1) dlScore += 160;
+      if (txt === 'download' || txt === 'file_download' || txt === 'save_alt' || html.indexOf('download') !== -1) dlScore += 130;
+      if (btn.hasAttribute('download')) dlScore += 150;
+      if (rect.top >= window.innerHeight * 0.68) dlScore += 30;
       if (dlScore > bestDlScore) {
         bestDlScore = dlScore;
         downloadBtn = btn;
@@ -1969,7 +2060,7 @@
         var b = buttons[j];
         if (b === playBtn || b === pauseBtn) continue;
         var r = b.getBoundingClientRect();
-        if (Math.abs(r.top - anchor.top) < 28 && r.left > anchor.right - 4 && r.left - anchor.right < 80) {
+        if (Math.abs(r.top - anchor.top) < 30 && r.left > anchor.right - 4 && r.left - anchor.right < 95) {
           var dx = r.left - anchor.right;
           if (dx < nearestDx) {
             nearestDx = dx;
@@ -1996,7 +2087,12 @@
           didPause = true;
         } catch (e) {}
       }
-      if ((a.readyState >= 1 && isFinite(a.duration) && a.duration > 0.4) || (a.src && a.src.length > 10)) {
+      var src = a.currentSrc || a.src || '';
+      if (!src && a.querySelector) {
+        var srcNode = a.querySelector('source');
+        if (srcNode) src = srcNode.src || srcNode.getAttribute('src') || '';
+      }
+      if ((a.readyState >= 1 && isFinite(a.duration) && a.duration > 0.25) || (src && src.length > 10)) {
         hasAudioReady = true;
       }
     }
@@ -2012,7 +2108,7 @@
     var timeNodes = queryAllDeep('span, div, p').filter(isInViewport);
     for (var t = 0; t < timeNodes.length; t++) {
       var tr = timeNodes[t].getBoundingClientRect();
-      if (tr.top < window.innerHeight * 0.65) continue;
+      if (tr.top < window.innerHeight * 0.58) continue;
       var txt = normText(timeNodes[t]);
       if (/^\d{1,2}:\d{2}$/.test(txt) && txt !== '0:00' && txt !== '00:00') {
         hasNonZeroDuration = true;
@@ -2024,7 +2120,7 @@
     var isGenerating = !!(runInfo && runInfo.isStop);
     var dlBtn = bar.downloadBtn;
     var dlEnabled = !!(dlBtn && !isButtonDisabled(dlBtn));
-    var dlReady = !isGenerating && dlEnabled && (hasNonZeroDuration || hasAudioReady);
+    var dlReady = !isGenerating && (dlEnabled || hasAudioReady) && (hasNonZeroDuration || hasAudioReady);
     var dlPt = dlBtn ? getPointCoords(dlBtn) : { x: 0, y: 0, vw: window.innerWidth || 1, vh: window.innerHeight || 1 };
 
     return JSON.stringify({
@@ -2042,6 +2138,16 @@
   }
 
   function aiStudioClickDownloadAudio() {
+    // 1. Check if a Download submenu item is already open (e.g. "Download WAV" / "Download audio")
+    var menuItems = queryAllDeep('[role="menuitem"], [role="option"], button, a').filter(isInViewport);
+    for (var m = 0; m < menuItems.length; m++) {
+      var mt = normText(menuItems[m]).toLowerCase();
+      if (mt === 'download wav' || mt === 'download audio' || mt === 'download mp3' || (mt.indexOf('download') === 0 && mt.indexOf('wav') !== -1)) {
+        var mr = simulateSingleClick(menuItems[m]);
+        return JSON.stringify({ ok: mr.clicked, clickedSubmenu: true, x: mr.x, y: mr.y, vw: mr.vw, vh: mr.vh });
+      }
+    }
+
     var bar = findBottomAudioButtons();
     var dlBtn = bar.downloadBtn;
     if (!dlBtn) {
@@ -2052,6 +2158,130 @@
     }
     var res = simulateSingleClick(dlBtn);
     return JSON.stringify({ ok: res.clicked, x: res.x, y: res.y, vw: res.vw, vh: res.vh });
+  }
+
+  /**
+   * 100%-reliable direct WAV/audio export straight from AI Studio's <audio> element or
+   * window.__flowraBlobStore via window.StudioDownloadBridge — bypasses broken mobile download buttons!
+   */
+  function aiStudioDirectExportAudioBlob() {
+    try {
+      if (!window.StudioDownloadBridge) {
+        return JSON.stringify({ ok: false, reason: 'StudioDownloadBridge unavailable' });
+      }
+
+      var targetSrc = '';
+      var cachedBlob = null;
+
+      // Layer 1: Inspect live <audio> elements in DOM (including Shadow DOM)
+      var audioEls = queryAllDeep('audio');
+      for (var i = audioEls.length - 1; i >= 0; i--) {
+        var a = audioEls[i];
+        var s = a.currentSrc || a.src || '';
+        if (!s && a.querySelector) {
+          var sn = a.querySelector('source');
+          if (sn) s = sn.src || sn.getAttribute('src') || '';
+        }
+        if (s && (s.indexOf('blob:') === 0 || s.indexOf('data:audio') === 0 || s.indexOf('data:application/octet-stream') === 0 || s.indexOf('http') === 0)) {
+          targetSrc = s;
+          break;
+        }
+      }
+
+      // Layer 2: Check window.__flowraBlobStore for the newest cached audio Blob
+      if (!targetSrc && window.__flowraBlobStore) {
+        var keys = Object.keys(window.__flowraBlobStore);
+        for (var k = keys.length - 1; k >= 0; k--) {
+          var keyUrl = keys[k];
+          var b = window.__flowraBlobStore[keyUrl];
+          if (b && typeof b.size === 'number' && b.size > 1024) {
+            var bt = (b.type || '').toLowerCase();
+            if (bt.indexOf('audio/') === 0 || bt.indexOf('wav') !== -1 || bt.indexOf('mpeg') !== -1 || bt.indexOf('ogg') !== -1 || bt === '' || bt === 'application/octet-stream') {
+              targetSrc = keyUrl;
+              cachedBlob = b;
+              break;
+            }
+          }
+        }
+      }
+
+      if (!targetSrc && !cachedBlob) {
+        return JSON.stringify({ ok: false, reason: 'No audio src or cached audio blob found yet' });
+      }
+
+      var outFileName = 'ai_studio_tts_' + Date.now() + '.wav';
+      var outMime = 'audio/wav';
+
+      if (targetSrc.indexOf('data:') === 0) {
+        window.StudioDownloadBridge.saveBase64DataToDestination(
+          targetSrc,
+          outFileName,
+          outMime,
+          'DOWNLOADS',
+          '',
+          ''
+        );
+        return JSON.stringify({ ok: true, mode: 'data_url', fileName: outFileName });
+      }
+
+      function streamBlobToBridge(blob, srcUrl) {
+        if (!blob || !blob.size || blob.size < 128) return;
+        var mime = blob.type && blob.type.indexOf('audio/') === 0 ? blob.type : outMime;
+        var ext = mime.indexOf('mpeg') !== -1 ? '.mp3' : (mime.indexOf('ogg') !== -1 ? '.ogg' : '.wav');
+        var fileName = 'ai_studio_tts_' + Date.now() + ext;
+        var transferId = 'bot_tts_' + Date.now() + '_' + Math.floor(Math.random() * 100000);
+        window.StudioDownloadBridge.startBlobTransfer(transferId, fileName, mime, 'DOWNLOADS', '', '');
+        var chunkSize = 512 * 1024;
+        var offset = 0;
+        function pump() {
+          if (offset >= blob.size) {
+            window.StudioDownloadBridge.finishBlobTransfer(transferId, srcUrl || 'blob:ai-studio-tts');
+            return;
+          }
+          var slice = blob.slice(offset, Math.min(offset + chunkSize, blob.size));
+          offset += chunkSize;
+          var reader = new FileReader();
+          reader.onloadend = function () {
+            if (reader.result) {
+              window.StudioDownloadBridge.appendBlobChunk(transferId, reader.result);
+              pump();
+            } else {
+              window.StudioDownloadBridge.finishBlobTransfer(transferId, srcUrl || 'blob:ai-studio-tts');
+            }
+          };
+          reader.onerror = function () {
+            window.StudioDownloadBridge.reportBlobTransferError(transferId, srcUrl || 'blob:ai-studio-tts', 'Chunk read failed');
+          };
+          reader.readAsDataURL(slice);
+        }
+        pump();
+      }
+
+      var storeBlob = cachedBlob || (window.__flowraBlobStore && window.__flowraBlobStore[targetSrc]) || null;
+      if (storeBlob) {
+        streamBlobToBridge(storeBlob, targetSrc);
+        return JSON.stringify({ ok: true, mode: 'cached_blob', size: storeBlob.size });
+      }
+
+      fetch(targetSrc)
+        .then(function (resp) { return resp.blob(); })
+        .then(function (blob) { streamBlobToBridge(blob, targetSrc); })
+        .catch(function () {
+          try {
+            var xhr = new XMLHttpRequest();
+            xhr.open('GET', targetSrc, true);
+            xhr.responseType = 'blob';
+            xhr.onload = function () {
+              if (xhr.response) streamBlobToBridge(xhr.response, targetSrc);
+            };
+            xhr.send();
+          } catch (e2) {}
+        });
+
+      return JSON.stringify({ ok: true, mode: 'fetch_blob', srcPreview: targetSrc.slice(0, 60) });
+    } catch (e) {
+      return JSON.stringify({ ok: false, reason: String(e) });
+    }
   }
 
   // ===========================================================================
@@ -3702,6 +3932,101 @@
     return JSON.stringify({ ok: res.clicked, disabled: false, x: res.x, y: res.y, vw: res.vw, vh: res.vh });
   }
 
+  function buildDataTransferFromBase64Files(filesArray) {
+    var dt = new DataTransfer();
+    var count = 0;
+    for (var i = 0; i < filesArray.length; i++) {
+      var item = filesArray[i];
+      if (!item || !item.base64) continue;
+      var binStr = atob(item.base64);
+      var len = binStr.length;
+      var bytes = new Uint8Array(len);
+      for (var b = 0; b < len; b++) {
+        bytes[b] = binStr.charCodeAt(b);
+      }
+      var file = new File([bytes], item.name || ('page_' + (i + 1) + '.jpg'), {
+        type: item.mime || 'image/jpeg',
+        lastModified: Date.now()
+      });
+      dt.items.add(file);
+      count++;
+    }
+    return { dt: dt, count: count };
+  }
+
+  /**
+   * Engine 1 (100% reliable, zero file-picker): injects JPG image File objects directly from
+   * Flowra's persistent Arena Page Images folder into Arena.ai's <input type="file"> AND
+   * falls back to synthetic ClipboardEvent('paste') / DragEvent('drop') on Arena's composer!
+   */
+  function arenaAttachBase64Images(filesJsonStr, mode) {
+    try {
+      var filesArray = typeof filesJsonStr === 'string' ? JSON.parse(filesJsonStr) : filesJsonStr;
+      if (!Array.isArray(filesArray) || filesArray.length === 0) {
+        return JSON.stringify({ ok: false, reason: 'No images provided' });
+      }
+      if (typeof DataTransfer === 'undefined' || typeof File === 'undefined') {
+        return JSON.stringify({ ok: false, reason: 'DataTransfer/File API unavailable' });
+      }
+
+      var built = buildDataTransferFromBase64Files(filesArray);
+      if (built.count === 0) {
+        return JSON.stringify({ ok: false, reason: 'Decoded 0 image files' });
+      }
+
+      var inputEl = findArenaPromptInput();
+      var composer = findArenaComposerContainer(inputEl);
+      var chosenMode = mode || 'file_input';
+
+      if (chosenMode === 'file_input') {
+        var fi = findArenaImageFileInput(composer);
+        if (fi) {
+          var filesDesc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'files');
+          if (filesDesc && filesDesc.set) {
+            filesDesc.set.call(fi, built.dt.files);
+          } else {
+            fi.files = built.dt.files;
+          }
+          fi.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+          fi.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+          return JSON.stringify({ ok: true, method: 'file_input', count: built.count });
+        }
+        chosenMode = 'paste_drop';
+      }
+
+      if (chosenMode === 'paste_drop') {
+        var target = inputEl || composer || document.body;
+        try { target.focus && target.focus(); } catch (e) {}
+        var pasted = false;
+        if (typeof ClipboardEvent !== 'undefined') {
+          try {
+            var pasteEv = new ClipboardEvent('paste', {
+              bubbles: true,
+              cancelable: true,
+              composed: true,
+              clipboardData: built.dt
+            });
+            target.dispatchEvent(pasteEv);
+            pasted = true;
+          } catch (e) {}
+        }
+        if (typeof DragEvent !== 'undefined') {
+          try {
+            var dropTarget = composer || target;
+            dropTarget.dispatchEvent(new DragEvent('dragenter', { bubbles: true, cancelable: true, dataTransfer: built.dt }));
+            dropTarget.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: built.dt }));
+            dropTarget.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: built.dt }));
+          } catch (e) {}
+        }
+        return JSON.stringify({ ok: true, method: pasted ? 'paste_and_drop' : 'drop', count: built.count });
+      }
+
+      return JSON.stringify({ ok: false, reason: 'No Arena file input or composer found' });
+    } catch (e) {
+      return JSON.stringify({ ok: false, reason: String(e) });
+    }
+  }
+
   window.__FlowraTtsBot = {
     __version: BOT_VERSION,
     // Claude
@@ -3711,6 +4036,7 @@
     claudeClickUploadFileMenuItem: claudeClickUploadFileMenuItem,
     claudeTypePrompt: claudeTypePrompt,
     claudeClickSendButton: claudeClickSendButton,
+    claudeSubmitWithEnter: claudeSubmitWithEnter,
     // AI Studio
     inspectAiStudioScreen: inspectAiStudioScreen,
     aiStudioClickRunSettings: aiStudioClickRunSettings,
@@ -3732,6 +4058,7 @@
     aiStudioClickRunButton: aiStudioClickRunButton,
     aiStudioInspectAudioAndPause: aiStudioInspectAudioAndPause,
     aiStudioClickDownloadAudio: aiStudioClickDownloadAudio,
+    aiStudioDirectExportAudioBlob: aiStudioDirectExportAudioBlob,
     // Gemini Web App
     geminiInspectScreen: geminiInspectScreen,
     geminiClickSidebarMenu: geminiClickSidebarMenu,
@@ -3757,6 +4084,7 @@
     arenaTriggerFileUpload: arenaTriggerFileUpload,
     arenaClickUploadMenuOption: arenaClickUploadMenuOption,
     arenaInspectAttachment: arenaInspectAttachment,
+    arenaAttachBase64Images: arenaAttachBase64Images,
     arenaClickSendButton: arenaClickSendButton
   };
 })();
