@@ -58,6 +58,19 @@ class ClaudeTtsBotTest {
         assertEquals(testUri, bot.consumePendingAutoUploadUri())
         assertNull(bot.consumePendingAutoUploadUri())
 
+        val img1 = Uri.parse("content://com.example.fileprovider/cache_files/video_1_page_1.jpg")
+        val img2 = Uri.parse("content://com.example.fileprovider/cache_files/video_1_page_2.jpg")
+        bot.armPendingAutoUploadUris(listOf(img1, img2))
+        val multiConsumed = bot.consumePendingAutoUploadUris(allowMultiple = true)
+        assertNotNull(multiConsumed)
+        assertEquals(listOf(img1, img2), multiConsumed!!.toList())
+        assertNull(bot.consumePendingAutoUploadUris(allowMultiple = true))
+
+        bot.armPendingAutoUploadUris(listOf(img1, img2))
+        assertEquals(listOf(img1), bot.consumePendingAutoUploadUris(allowMultiple = false)?.toList())
+        assertEquals(listOf(img2), bot.consumePendingAutoUploadUris(allowMultiple = false)?.toList())
+        assertNull(bot.consumePendingAutoUploadUris(allowMultiple = false))
+
         webViewManager.closeAllTabsAndResetToStartPage()
         val claudeTabId = bot.openOrFocusClaudeTab(webViewManager)
         val aiStudioTabId = bot.openOrFocusAiStudioTab(webViewManager)

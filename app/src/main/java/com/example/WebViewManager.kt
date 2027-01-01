@@ -2499,9 +2499,10 @@ class WebViewManager(private val appContext: Context) {
         callback: ValueCallback<Array<Uri>>,
         fileChooserParams: WebChromeClient.FileChooserParams
     ): Boolean {
-        val botAutoUploadUri = ClaudeTtsBotManager.getInstance(appContext).consumePendingAutoUploadUri()
-        if (botAutoUploadUri != null) {
-            callback.onReceiveValue(arrayOf(botAutoUploadUri))
+        val allowMultiple = fileChooserParams.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE
+        val botAutoUploadUris = ClaudeTtsBotManager.getInstance(appContext).consumePendingAutoUploadUris(allowMultiple)
+        if (!botAutoUploadUris.isNullOrEmpty()) {
+            callback.onReceiveValue(botAutoUploadUris)
             return true
         }
 

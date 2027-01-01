@@ -1,5 +1,5 @@
 (function () {
-  var BOT_VERSION = 8;
+  var BOT_VERSION = 9;
   if (window.__FlowraTtsBot && window.__FlowraTtsBot.__version === BOT_VERSION) {
     return;
   }
@@ -3476,20 +3476,31 @@
       var txt = normText(el).toLowerCase();
       if (!txt || txt.length > 48) continue;
       if (
+        txt === 'upload image' ||
+        txt === 'upload images' ||
+        txt === 'add image' ||
+        txt === 'add images' ||
+        txt === 'upload photo' ||
+        txt === 'upload photos' ||
+        txt === 'add photo' ||
+        txt === 'add photos' ||
+        txt === 'attach image' ||
+        txt === 'attach images' ||
+        txt === 'choose image' ||
         txt === 'upload file' ||
         txt === 'upload files' ||
         txt === 'upload a file' ||
-        txt === 'upload pdf' ||
         txt === 'attach file' ||
         txt === 'attach files' ||
         txt === 'add file' ||
         txt === 'add files' ||
         txt === 'add files or photos' ||
+        txt === 'add photos or files' ||
         txt === 'upload from device' ||
         txt === 'upload from computer' ||
         txt === 'choose file' ||
-        (txt.indexOf('upload') !== -1 && (txt.indexOf('file') !== -1 || txt.indexOf('pdf') !== -1 || txt.indexOf('doc') !== -1 || txt.indexOf('device') !== -1) && txt.length < 40) ||
-        (txt.indexOf('attach') !== -1 && txt.indexOf('file') !== -1 && txt.length < 36)
+        (txt.indexOf('upload') !== -1 && (txt.indexOf('image') !== -1 || txt.indexOf('photo') !== -1 || txt.indexOf('file') !== -1 || txt.indexOf('device') !== -1) && txt.length < 40) ||
+        ((txt.indexOf('add') !== -1 || txt.indexOf('attach') !== -1) && (txt.indexOf('image') !== -1 || txt.indexOf('photo') !== -1 || txt.indexOf('file') !== -1) && txt.length < 36)
       ) {
         if (txt.length < bestLen) {
           bestLen = txt.length;
@@ -3500,33 +3511,53 @@
     return best ? { target: findClickableAncestor(best, 80), labelEl: best } : null;
   }
 
+  function findArenaImageFileInput(composer) {
+    var fileInputs = queryAllDeep('input[type="file"]', composer);
+    if (fileInputs.length === 0) {
+      fileInputs = queryAllDeep('input[type="file"]');
+    }
+    var bestFi = null;
+    var bestScore = -1;
+    for (var i = 0; i < fileInputs.length; i++) {
+      var fi = fileInputs[i];
+      if (fi.disabled) continue;
+      var acc = (fi.getAttribute('accept') || '').toLowerCase();
+      // Skip audio-only or video-only inputs
+      if (acc && (acc.indexOf('audio/') !== -1 || acc.indexOf('video/') !== -1) && acc.indexOf('image/') === -1 && acc.indexOf('*/*') === -1) {
+        continue;
+      }
+      var score = 10;
+      if (acc.indexOf('image/') !== -1 || acc.indexOf('.jpg') !== -1 || acc.indexOf('.jpeg') !== -1 || acc.indexOf('.png') !== -1) {
+        score += 100;
+      } else if (!acc || acc.indexOf('*/*') !== -1) {
+        score += 50;
+      }
+      if (fi.multiple) {
+        score += 30;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        bestFi = fi;
+      }
+    }
+    return bestFi;
+  }
+
   function arenaTriggerFileUpload(skipDirectFileInput) {
     var inputEl = findArenaPromptInput();
     var composer = findArenaComposerContainer(inputEl);
 
-    // 1. Prefer triggering a PDF-compatible <input type="file"> directly when allowed
+    // 1. Prefer triggering an image-compatible <input type="file"> directly when allowed
     if (!skipDirectFileInput) {
-      var fileInputs = queryAllDeep('input[type="file"]', composer);
-      if (fileInputs.length === 0) {
-        fileInputs = queryAllDeep('input[type="file"]');
-      }
-      var bestFi = null;
-      for (var i = 0; i < fileInputs.length; i++) {
-        var fi = fileInputs[i];
-        if (fi.disabled) continue;
-        var acc = (fi.getAttribute('accept') || '').toLowerCase();
-        if (acc && acc.indexOf('image/') !== -1 && acc.indexOf('pdf') === -1 && acc.indexOf('*/*') === -1 && acc.indexOf('application/') === -1) {
-          continue;
-        }
-        bestFi = fi;
-        if (!acc || acc.indexOf('pdf') !== -1 || acc.indexOf('*/*') !== -1) {
-          break;
-        }
-      }
+      var bestFi = findArenaImageFileInput(composer);
       if (bestFi) {
         try {
           bestFi.click();
-          return JSON.stringify({ ok: true, clickedFileInputDirectly: true });
+          return JSON.stringify({
+            ok: true,
+            clickedFileInputDirectly: true,
+            supportsMultiple: !!bestFi.multiple
+          });
         } catch (e) {}
       }
     }
@@ -3566,18 +3597,14 @@
         vh: res.vh
       });
     }
-    var fileInputs = queryAllDeep('input[type="file"]');
-    for (var i = fileInputs.length - 1; i >= 0; i--) {
-      var fi = fileInputs[i];
-      if (fi.disabled) continue;
-      var acc = (fi.getAttribute('accept') || '').toLowerCase();
-      if (acc && acc.indexOf('image/') !== -1 && acc.indexOf('pdf') === -1 && acc.indexOf('*/*') === -1) continue;
+    var bestFi = findArenaImageFileInput(null);
+    if (bestFi) {
       try {
-        fi.click();
-        return JSON.stringify({ ok: true, clickedFileInputDirectly: true });
+        bestFi.click();
+        return JSON.stringify({ ok: true, clickedFileInputDirectly: true, supportsMultiple: !!bestFi.multiple });
       } catch (e) {}
     }
-    return JSON.stringify({ ok: false, reason: 'Arena.ai upload menu option not visible' });
+    return JSON.stringify({ ok: false, reason: 'Arena.ai image upload menu option not visible' });
   }
 
   function arenaInspectAttachment(expectedFileName) {
@@ -3587,13 +3614,26 @@
     var composerText = composer ? normText(composer).toLowerCase() : '';
     var hasAttachment = false;
     var isUploading = false;
+    var imagePreviewCount = 0;
 
     if (composer) {
+      // Count uploaded image thumbnail previews inside Arena's composer
+      var imgs = queryAllDeep('img', composer).filter(isInViewport);
+      for (var i = 0; i < imgs.length; i++) {
+        var src = (imgs[i].getAttribute('src') || '').toLowerCase();
+        var r = imgs[i].getBoundingClientRect();
+        if (r.width >= 24 && r.height >= 24 && (src.indexOf('blob:') === 0 || src.indexOf('data:image') === 0 || src.indexOf('http') === 0)) {
+          // Ignore tiny provider logos inside model selector pill
+          if (!imgs[i].closest('button') || r.width >= 36) {
+            imagePreviewCount++;
+          }
+        }
+      }
       var chips = queryAllDeep(
-        '[data-testid*="file"], [data-testid*="attachment"], [data-testid*="preview"], [class*="attachment"], [class*="file-chip"], button[aria-label*="Remove" i], button[aria-label*="Delete" i]',
+        '[data-testid*="image"], [data-testid*="file"], [data-testid*="attachment"], [data-testid*="preview"], [class*="attachment"], [class*="file-chip"], button[aria-label*="Remove" i], button[aria-label*="Delete" i]',
         composer
       ).filter(isInViewport);
-      if (chips.length > 0) {
+      if (imagePreviewCount > 0 || chips.length > 0) {
         hasAttachment = true;
       }
       var spinners = queryAllDeep('[role="progressbar"], [aria-busy="true"], .animate-spin, [class*="spinner"], [class*="loading"]', composer).filter(isInViewport);
@@ -3601,15 +3641,16 @@
         isUploading = true;
       }
     }
-    if (!hasAttachment && expectedLower && composerText.indexOf(expectedLower.replace(/\.pdf$/i, '').slice(0, 14)) !== -1) {
+    if (!hasAttachment && expectedLower && composerText.indexOf(expectedLower.replace(/\.(jpg|jpeg|png|pdf)$/i, '').slice(0, 14)) !== -1) {
       hasAttachment = true;
     }
-    if (!hasAttachment && (composerText.indexOf('.pdf') !== -1 || composerText.indexOf('video_') !== -1)) {
+    if (!hasAttachment && (composerText.indexOf('.jpg') !== -1 || composerText.indexOf('.png') !== -1 || composerText.indexOf('video_') !== -1)) {
       hasAttachment = true;
     }
 
     return JSON.stringify({
       hasAttachment: hasAttachment,
+      imagePreviewCount: imagePreviewCount,
       isUploading: isUploading
     });
   }

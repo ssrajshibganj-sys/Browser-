@@ -36,7 +36,7 @@ enum class BotStep(val stepNumber: Int, val label: String) {
     OPENING_ARENA_NEW_CHAT(21, "Opening New Chat in Arena.ai"),
     SELECTING_ARENA_MODEL(22, "Selecting claude-sonnet-5.6 (Code)"),
     PASTING_ARENA_PROMPT(23, "Pasting SRT/JSON + Main Prompt"),
-    UPLOADING_ARENA_PDF_PAGES(24, "Uploading sliced PDF pages to Arena.ai"),
+    UPLOADING_ARENA_PDF_PAGES(24, "Uploading PDF page images to Arena.ai"),
     SENDING_ARENA_PROMPT(25, "Sending prompt in Arena.ai"),
     COMPLETED_VIDEO_1(25, "Complete! Claude -> AI Studio -> Gemini -> Arena done"),
     ERROR(0, "Stopped with error")

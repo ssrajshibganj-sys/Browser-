@@ -28,7 +28,6 @@ import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 
 data class BotCompletedDownload(
@@ -76,7 +75,8 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
     @Volatile
     private var audioDownloadDeferred: CompletableDeferred<BotCompletedDownload>? = null
 
-    private val pendingAutoUploadUriRef = AtomicReference<Uri?>(null)
+    private val pendingAutoUploadLock = Any()
+    private val pendingAutoUploadQueue = ArrayDeque<Uri>()
 
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
 
@@ -85,7 +85,7 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
         const val AI_STUDIO_DEFAULT_URL = "https://aistudio.google.com/prompts/new_chat"
         const val GEMINI_DEFAULT_URL = "https://gemini.google.com/app"
         const val ARENA_DEFAULT_URL = "https://arena.ai"
-        private const val BOT_JS_VERSION = 8
+        private const val BOT_JS_VERSION = 9
         private const val BOT_PREFS_NAME = "flowra_bot_prefs"
         private const val KEY_CLAUDE_PROMPT_SCRIPT = "claude_prompt_script"
         private const val KEY_ARENA_MAIN_PROMPT = "arena_main_prompt"
@@ -149,13 +149,54 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
     }
 
     /**
-     * Called by WebViewManager.handleShowFileChooser() so Gemini's file upload receives
-     * the freshly downloaded WAV file automatically with zero manual file-picker interaction.
+     * Called by WebViewManager.handleShowFileChooser() so Claude, Gemini, and Arena.ai receive
+     * the queued file(s) automatically with zero manual file-picker interaction.
+     * Supports both multi-select inputs (delivers all queued images at once) and single-select
+     * inputs (delivers one image at a time while leaving the rest queued for the next '+' tap).
      */
-    fun consumePendingAutoUploadUri(): Uri? = pendingAutoUploadUriRef.getAndSet(null)
+    fun consumePendingAutoUploadUris(allowMultiple: Boolean = true): Array<Uri>? {
+        synchronized(pendingAutoUploadLock) {
+            if (pendingAutoUploadQueue.isEmpty()) return null
+            if (allowMultiple || pendingAutoUploadQueue.size == 1) {
+                val all = pendingAutoUploadQueue.toTypedArray()
+                pendingAutoUploadQueue.clear()
+                return all
+            }
+            val next = pendingAutoUploadQueue.removeFirst()
+            return arrayOf(next)
+        }
+    }
+
+    fun consumePendingAutoUploadUri(): Uri? {
+        return consumePendingAutoUploadUris(allowMultiple = false)?.firstOrNull()
+    }
 
     internal fun armPendingAutoUploadUri(uri: Uri?) {
-        pendingAutoUploadUriRef.set(uri)
+        synchronized(pendingAutoUploadLock) {
+            pendingAutoUploadQueue.clear()
+            if (uri != null) {
+                pendingAutoUploadQueue.addLast(uri)
+            }
+        }
+    }
+
+    internal fun armPendingAutoUploadUris(uris: List<Uri>) {
+        synchronized(pendingAutoUploadLock) {
+            pendingAutoUploadQueue.clear()
+            uris.forEach { pendingAutoUploadQueue.addLast(it) }
+        }
+    }
+
+    private fun clearPendingAutoUploadUris() {
+        synchronized(pendingAutoUploadLock) {
+            pendingAutoUploadQueue.clear()
+        }
+    }
+
+    private fun pendingAutoUploadCount(): Int {
+        synchronized(pendingAutoUploadLock) {
+            return pendingAutoUploadQueue.size
+        }
     }
 
     fun refreshDetectedTabs(webViewManager: WebViewManager) {
@@ -252,7 +293,7 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
         awaitingAudioDownload = false
         audioDownloadDeferred?.cancel()
         audioDownloadDeferred = null
-        pendingAutoUploadUriRef.set(null)
+        clearPendingAutoUploadUris()
         activeJob?.cancel()
         activeJob = null
         _state.update {
@@ -353,7 +394,7 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
         awaitingAudioDownload = false
         audioDownloadDeferred?.cancel()
         audioDownloadDeferred = null
-        pendingAutoUploadUriRef.set(null)
+        clearPendingAutoUploadUris()
         activeJob?.cancel()
         activeJob = null
         _state.update {
@@ -520,7 +561,7 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                     var pdfAttached = false
                     try {
                         for (attempt in 0 until 7) {
-                            if (pendingAutoUploadUriRef.get() == null) {
+                            if (pendingAutoUploadCount() == 0) {
                                 pdfAttached = true
                                 break
                             }
@@ -529,7 +570,7 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                             val skipDirect = attempt >= 1
                             val trigRes = evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeTriggerFileUpload($skipDirect)")
                             delay(650L)
-                            if (pendingAutoUploadUriRef.get() == null) {
+                            if (pendingAutoUploadCount() == 0) {
                                 pdfAttached = true
                                 break
                             }
@@ -537,13 +578,13 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                                 performNativeWebViewTap(claudeWebView, trigRes)
                                 delay(650L)
                             }
-                            if (pendingAutoUploadUriRef.get() == null) {
+                            if (pendingAutoUploadCount() == 0) {
                                 pdfAttached = true
                                 break
                             }
                             val menuRes = evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeClickUploadFileMenuItem()")
                             delay(700L)
-                            if (pendingAutoUploadUriRef.get() == null) {
+                            if (pendingAutoUploadCount() == 0) {
                                 pdfAttached = true
                                 break
                             }
@@ -551,7 +592,7 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                                 appendLog("Retrying Claude upload menu with native touch tap...")
                                 performNativeWebViewTap(claudeWebView, menuRes)
                                 delay(850L)
-                                if (pendingAutoUploadUriRef.get() == null) {
+                                if (pendingAutoUploadCount() == 0) {
                                     pdfAttached = true
                                     break
                                 }
@@ -560,7 +601,7 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                         }
                     } finally {
                         if (!pdfAttached) {
-                            pendingAutoUploadUriRef.set(null)
+                            clearPendingAutoUploadUris()
                         }
                     }
 
@@ -1489,14 +1530,14 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
         var fileUploaded = false
         try {
             for (attempt in 0 until 6) {
-                if (pendingAutoUploadUriRef.get() == null) {
+                if (pendingAutoUploadCount() == 0) {
                     fileUploaded = true
                     break
                 }
                 ensureBotScriptInjected(geminiWebView)
                 val plusRes = evalBotJson(geminiWebView, "window.__FlowraTtsBot.geminiClickPlusButton()")
                 delay(550L)
-                if (pendingAutoUploadUriRef.get() == null) {
+                if (pendingAutoUploadCount() == 0) {
                     fileUploaded = true
                     break
                 }
@@ -1507,7 +1548,7 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
 
                 val uploadRes = evalBotJson(geminiWebView, "window.__FlowraTtsBot.geminiClickUploadFilesItem()")
                 delay(700L)
-                if (pendingAutoUploadUriRef.get() == null) {
+                if (pendingAutoUploadCount() == 0) {
                     fileUploaded = true
                     break
                 }
@@ -1515,7 +1556,7 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                     appendLog("Retrying 'Upload files' with native touch tap...")
                     performNativeWebViewTap(geminiWebView, uploadRes)
                     delay(800L)
-                    if (pendingAutoUploadUriRef.get() == null) {
+                    if (pendingAutoUploadCount() == 0) {
                         fileUploaded = true
                         break
                     }
@@ -1524,7 +1565,7 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
             }
         } finally {
             if (!fileUploaded) {
-                pendingAutoUploadUriRef.set(null)
+                clearPendingAutoUploadUris()
             }
         }
 
@@ -1966,17 +2007,17 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
         appendLog("Pasted $outputTitle + Main Prompt (${combinedArenaText.length} chars) into Arena.ai!")
         delay(500L)
 
-        // Step 24: Slice exact Video PDF pages noted from Claude and upload them via Arena.ai's bottom-left (+) button!
-        var uploadedSlicedPdfSummary = ""
+        // Step 24: Convert the noted PDF pages into crisp JPG images and upload them via Arena.ai's bottom-left (+) button!
+        var uploadedImagesSummary = ""
         val currentState = _state.value
         val requestedPages = BotPdfPageHelper.parsePageSpec(currentState.detectedVideoPagesSpec)
         if (currentState.hasSelectedPdf && requestedPages.isNotEmpty()) {
             val pagesLabel = BotPdfPageHelper.formatPageList(requestedPages)
             updateStep(
                 BotStep.UPLOADING_ARENA_PDF_PAGES,
-                "Extracting PDF pages ($pagesLabel) for Video ${currentState.videoNumber}..."
+                "Converting PDF pages ($pagesLabel) to JPG images..."
             )
-            appendLog("Slicing PDF pages ($pagesLabel) from ${currentState.selectedPdfName} for Arena.ai...")
+            appendLog("Converting PDF pages ($pagesLabel) from ${currentState.selectedPdfName} into JPG images for Arena.ai...")
 
             val sourcePdfUri = try {
                 Uri.parse(currentState.selectedPdfUri)
@@ -1989,107 +2030,157 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                 return
             }
 
-            val sliced = BotPdfPageHelper.extractPagesToTempPdf(
+            val exportedImages = BotPdfPageHelper.extractPagesToTempImages(
                 context = appContext,
                 sourcePdfUri = sourcePdfUri,
                 requestedPages = requestedPages,
                 videoNumber = currentState.videoNumber
             )
 
-            if (sliced == null) {
+            if (exportedImages == null) {
                 appendLog(
-                    "Could not extract pages ($pagesLabel) from ${currentState.selectedPdfName} (pages may be out of range); continuing without PDF slice.",
+                    "Could not convert pages ($pagesLabel) from ${currentState.selectedPdfName} to images (pages may be out of range); continuing without page images.",
                     isError = false
                 )
             } else {
-                val includedLabel = BotPdfPageHelper.formatPageList(sliced.includedPages)
-                _state.update { it.copy(lastSlicedPdfName = sliced.displayName) }
+                val imgCount = exportedImages.contentUris.size
+                val includedLabel = BotPdfPageHelper.formatPageList(exportedImages.includedPages)
+                val exportSummaryLabel = "$imgCount JPG image${if (imgCount == 1) "" else "s"} (pages $includedLabel)"
+                _state.update { it.copy(lastSlicedPdfName = exportSummaryLabel) }
                 appendLog(
-                    "Created sliced PDF '${sliced.displayName}' (pages $includedLabel of ${sliced.totalSourcePages}, ${(sliced.sizeBytes / 1024L).coerceAtLeast(1L)} KB). Uploading via Arena.ai + button..."
+                    "Exported $exportSummaryLabel (${(exportedImages.totalSizeBytes / 1024L).coerceAtLeast(1L)} KB total). Uploading via Arena.ai + button..."
                 )
                 updateStep(
                     BotStep.UPLOADING_ARENA_PDF_PAGES,
-                    "Uploading pages $includedLabel (${sliced.displayName}) to Arena.ai..."
+                    "Uploading $exportSummaryLabel to Arena.ai..."
                 )
 
-                armPendingAutoUploadUri(sliced.contentUri)
-                var arenaPdfAttached = false
+                armPendingAutoUploadUris(exportedImages.contentUris)
+                var allImagesAttached = false
                 try {
-                    for (attempt in 0 until 7) {
-                        if (pendingAutoUploadUriRef.get() == null) {
-                            arenaPdfAttached = true
+                    // Handles both multi-select <input type="file" multiple> (all images in 1 click)
+                    // and single-select <input type="file"> (automatically repeats '+' click per image)
+                    var attemptsWithoutProgress = 0
+                    val maxTotalRounds = (imgCount * 5).coerceAtLeast(7)
+                    for (round in 0 until maxTotalRounds) {
+                        val beforeCount = pendingAutoUploadCount()
+                        if (beforeCount == 0) {
+                            allImagesAttached = true
                             break
                         }
+                        if (attemptsWithoutProgress >= 6) {
+                            break
+                        }
+
                         ensureBotScriptInjected(arenaWebView)
-                        val skipDirect = attempt >= 1
+                        val skipDirect = attemptsWithoutProgress >= 1
                         val trigRes = evalBotJson(arenaWebView, "window.__FlowraTtsBot.arenaTriggerFileUpload($skipDirect)")
-                        delay(650L)
-                        if (pendingAutoUploadUriRef.get() == null) {
-                            arenaPdfAttached = true
-                            break
-                        }
-                        if (trigRes != null && trigRes.optBoolean("clickedPlusButton", false) && trigRes.optDouble("x", 0.0) > 0.0) {
-                            performNativeWebViewTap(arenaWebView, trigRes)
-                            delay(650L)
-                        }
-                        if (pendingAutoUploadUriRef.get() == null) {
-                            arenaPdfAttached = true
-                            break
-                        }
-                        val menuRes = evalBotJson(arenaWebView, "window.__FlowraTtsBot.arenaClickUploadMenuOption()")
                         delay(700L)
-                        if (pendingAutoUploadUriRef.get() == null) {
-                            arenaPdfAttached = true
-                            break
-                        }
-                        if (menuRes != null && menuRes.optDouble("x", 0.0) > 0.0) {
-                            appendLog("Retrying Arena.ai upload option with native touch tap...")
-                            performNativeWebViewTap(arenaWebView, menuRes)
-                            delay(850L)
-                            if (pendingAutoUploadUriRef.get() == null) {
-                                arenaPdfAttached = true
+
+                        if (pendingAutoUploadCount() < beforeCount) {
+                            attemptsWithoutProgress = 0
+                            val uploadedSoFar = imgCount - pendingAutoUploadCount()
+                            appendLog("Attached $uploadedSoFar/$imgCount page image(s) to Arena.ai...")
+                            if (pendingAutoUploadCount() == 0) {
+                                allImagesAttached = true
                                 break
                             }
+                            delay(850L)
+                            continue
                         }
+
+                        if (trigRes != null && trigRes.optBoolean("clickedPlusButton", false) && trigRes.optDouble("x", 0.0) > 0.0) {
+                            performNativeWebViewTap(arenaWebView, trigRes)
+                            delay(700L)
+                        }
+                        if (pendingAutoUploadCount() < beforeCount) {
+                            attemptsWithoutProgress = 0
+                            val uploadedSoFar = imgCount - pendingAutoUploadCount()
+                            appendLog("Attached $uploadedSoFar/$imgCount page image(s) to Arena.ai...")
+                            if (pendingAutoUploadCount() == 0) {
+                                allImagesAttached = true
+                                break
+                            }
+                            delay(850L)
+                            continue
+                        }
+
+                        val menuRes = evalBotJson(arenaWebView, "window.__FlowraTtsBot.arenaClickUploadMenuOption()")
+                        delay(750L)
+                        if (pendingAutoUploadCount() < beforeCount) {
+                            attemptsWithoutProgress = 0
+                            val uploadedSoFar = imgCount - pendingAutoUploadCount()
+                            appendLog("Attached $uploadedSoFar/$imgCount page image(s) to Arena.ai...")
+                            if (pendingAutoUploadCount() == 0) {
+                                allImagesAttached = true
+                                break
+                            }
+                            delay(850L)
+                            continue
+                        }
+
+                        if (menuRes != null && menuRes.optDouble("x", 0.0) > 0.0) {
+                            appendLog("Retrying Arena.ai image upload menu with native touch tap...")
+                            performNativeWebViewTap(arenaWebView, menuRes)
+                            delay(850L)
+                            if (pendingAutoUploadCount() < beforeCount) {
+                                attemptsWithoutProgress = 0
+                                val uploadedSoFar = imgCount - pendingAutoUploadCount()
+                                appendLog("Attached $uploadedSoFar/$imgCount page image(s) to Arena.ai...")
+                                if (pendingAutoUploadCount() == 0) {
+                                    allImagesAttached = true
+                                    break
+                                }
+                                delay(850L)
+                                continue
+                            }
+                        }
+
+                        attemptsWithoutProgress++
                         delay(500L)
                     }
+                    if (pendingAutoUploadCount() == 0) {
+                        allImagesAttached = true
+                    }
                 } finally {
-                    if (!arenaPdfAttached) {
-                        pendingAutoUploadUriRef.set(null)
+                    if (!allImagesAttached) {
+                        clearPendingAutoUploadUris()
                     }
                 }
 
-                if (!arenaPdfAttached) {
-                    failBot("Extracted pages $includedLabel (${sliced.displayName}), but could not attach them via Arena.ai's + button.")
+                if (!allImagesAttached) {
+                    val remaining = pendingAutoUploadCount()
+                    failBot("Exported $exportSummaryLabel, but could not attach all images via Arena.ai's + button ($remaining left).")
                     return
                 }
 
-                appendLog("Attached '${sliced.displayName}' to Arena.ai! Waiting for upload to finish...")
-                val quotedSlicedName = JSONObject.quote(sliced.displayName)
+                appendLog("All $imgCount page image(s) attached to Arena.ai! Waiting for image previews to finish uploading...")
+                val quotedFirstName = JSONObject.quote(exportedImages.displayNames.firstOrNull() ?: "video_")
                 for (attTick in 0 until 35) {
                     delay(800L)
-                    val attSt = evalBotJson(arenaWebView, "window.__FlowraTtsBot.arenaInspectAttachment($quotedSlicedName)")
+                    val attSt = evalBotJson(arenaWebView, "window.__FlowraTtsBot.arenaInspectAttachment($quotedFirstName)")
+                    val previewCount = attSt?.optInt("imagePreviewCount", 0) ?: 0
                     val hasAtt = attSt?.optBoolean("hasAttachment", false) == true
                     val isUploading = attSt?.optBoolean("isUploading", false) == true
-                    if (hasAtt && !isUploading) {
+                    if (!isUploading && (previewCount >= imgCount || (hasAtt && attTick >= 3))) {
                         break
                     }
-                    if (!isUploading && attTick >= 4) {
+                    if (!isUploading && attTick >= 6) {
                         break
                     }
                 }
-                delay(700L)
-                uploadedSlicedPdfSummary = " + PDF pages ($includedLabel)"
-                appendLog("Sliced PDF pages ($includedLabel) uploaded cleanly to Arena.ai!")
+                delay(800L)
+                uploadedImagesSummary = " + $exportSummaryLabel"
+                appendLog("Uploaded $exportSummaryLabel cleanly to Arena.ai!")
             }
         } else if (currentState.hasSelectedPdf) {
-            appendLog("No PDF page numbers noted for this video; skipping sliced PDF upload to Arena.ai.")
+            appendLog("No PDF page numbers noted for this video; skipping page image upload to Arena.ai.")
         }
 
-        // Step 25: Tap Send in Arena.ai once pasting & sliced PDF upload are complete
+        // Step 25: Tap Send in Arena.ai once pasting & page image uploads are complete
         var arenaSent = false
         if (_state.value.arenaAutoSend) {
-            updateStep(BotStep.SENDING_ARENA_PROMPT, "Sending prompt$uploadedSlicedPdfSummary on Arena.ai...")
+            updateStep(BotStep.SENDING_ARENA_PROMPT, "Sending prompt$uploadedImagesSummary on Arena.ai...")
             for (attempt in 0 until 15) {
                 ensureBotScriptInjected(arenaWebView)
                 val sendRes = evalBotJson(arenaWebView, "window.__FlowraTtsBot.arenaClickSendButton()")
@@ -2115,9 +2206,9 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
         }
 
         val finalSummary = if (arenaSent) {
-            "All done! $outputTitle + Main Prompt$uploadedSlicedPdfSummary sent to $targetModel (Code) on Arena.ai."
+            "All done! $outputTitle + Main Prompt$uploadedImagesSummary sent to $targetModel (Code) on Arena.ai."
         } else {
-            "All done! $outputTitle + Main Prompt$uploadedSlicedPdfSummary ready in $targetModel (Code) on Arena.ai."
+            "All done! $outputTitle + Main Prompt$uploadedImagesSummary ready in $targetModel (Code) on Arena.ai."
         }
         appendLog(finalSummary)
 
@@ -2300,7 +2391,7 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
         awaitingAudioDownload = false
         audioDownloadDeferred?.cancel()
         audioDownloadDeferred = null
-        pendingAutoUploadUriRef.set(null)
+        clearPendingAutoUploadUris()
         appendLog(reason, isError = true)
         _state.update {
             it.copy(

@@ -27,17 +27,29 @@ data class ExtractedPdfPagesResult(
     val sizeBytes: Long
 )
 
+data class ExtractedPageImagesResult(
+    val files: List<File>,
+    val contentUris: List<Uri>,
+    val displayNames: List<String>,
+    val includedPages: List<Int>,
+    val totalSourcePages: Int,
+    val totalSizeBytes: Long
+)
+
 /**
  * Parses page numbers referenced in Claude's generated video scripts (English or Bengali digits,
  * ranges like "1-4" / "1 to 4" / "১ থেকে ৪", lists like "1, 2, 5-7", and multi-video headings
- * like "Video 1: Pages 1-4"), and slices ONLY those exact pages out of the user's source PDF
- * into a clean temporary PDF using Android's built-in PdfRenderer + PdfDocument APIs.
+ * like "Video 1: Pages 1-4"), and renders ONLY those exact pages out of the user's source PDF
+ * into crisp JPEG images (for Arena.ai image-only uploads) or a sliced PDF using Android's
+ * built-in PdfRenderer API.
  */
 object BotPdfPageHelper {
 
-    private const val MAX_PAGES_PER_SLICE = 45
-    private const val MAX_RENDER_DIMENSION_PX = 1500
+    private const val MAX_PAGES_PER_SLICE = 20
+    private const val MAX_RENDER_DIMENSION_PX = 1600
+    private const val IMAGE_JPEG_QUALITY = 90
     private const val EXTRACTED_DIR_NAME = "bot_extracted_pdfs"
+    private const val EXTRACTED_IMAGES_DIR_NAME = "bot_extracted_page_images"
 
     private val PAGE_KEYWORD_REGEX = Regex(
         """(?i)(?:pdf[ \t]*pages?|book[ \t]*pages?|source[ \t]*pages?|pages?|pg\.?|pp\.?|p\.|পৃষ্ঠা(?:[ \t]*নম্বর|[ \t]*নং)?|পেজ(?:[ \t]*নম্বর|[ \t]*নং)?|পাতা)[ \t]*[:=\-#–—]?[ \t]*([0-9][0-9, \t&+\-–—]*(?:(?:to|and|থেকে|ও)[0-9, \t&+\-–—]*)*[0-9]|[0-9])"""
@@ -340,6 +352,138 @@ object BotPdfPageHelper {
                     includedPages = validPages,
                     totalSourcePages = totalSourcePages,
                     sizeBytes = outFile.length()
+                )
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            try {
+                pfd?.close()
+            } catch (_: Exception) {
+            }
+            try {
+                tempCopyFile?.delete()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    /**
+     * Renders ONLY [requestedPages] (1-based) from [sourcePdfUri] into crisp JPEG images inside
+     * app cache and returns FileProvider content:// URIs ready for Arena.ai image upload.
+     */
+    suspend fun extractPagesToTempImages(
+        context: Context,
+        sourcePdfUri: Uri,
+        requestedPages: List<Int>,
+        videoNumber: Int
+    ): ExtractedPageImagesResult? = withContext(Dispatchers.IO) {
+        val cleanRequested = requestedPages.filter { it >= 1 }.distinct().sorted().take(MAX_PAGES_PER_SLICE)
+        if (cleanRequested.isEmpty()) return@withContext null
+
+        val outDir = File(context.cacheDir, EXTRACTED_IMAGES_DIR_NAME).apply { mkdirs() }
+        // Clean up older exported page images so cache stays lightweight
+        outDir.listFiles()?.forEach { old ->
+            if (old.isFile && System.currentTimeMillis() - old.lastModified() > 2 * 60 * 60 * 1000L) {
+                old.delete()
+            }
+        }
+
+        var tempCopyFile: File? = null
+        var pfd: ParcelFileDescriptor? = null
+        try {
+            pfd = try {
+                context.contentResolver.openFileDescriptor(sourcePdfUri, "r")
+            } catch (_: Exception) {
+                null
+            }
+
+            if (pfd == null) {
+                val copy = File(outDir, "source_work_${System.currentTimeMillis()}.pdf")
+                context.contentResolver.openInputStream(sourcePdfUri)?.use { input ->
+                    FileOutputStream(copy).use { output ->
+                        input.copyTo(output)
+                    }
+                } ?: return@withContext null
+                tempCopyFile = copy
+                pfd = ParcelFileDescriptor.open(copy, ParcelFileDescriptor.MODE_READ_ONLY)
+            }
+
+            val renderer = try {
+                PdfRenderer(pfd)
+            } catch (_: Exception) {
+                pfd.close()
+                pfd = null
+                val copy = File(outDir, "source_work_${System.currentTimeMillis()}.pdf")
+                context.contentResolver.openInputStream(sourcePdfUri)?.use { input ->
+                    FileOutputStream(copy).use { output ->
+                        input.copyTo(output)
+                    }
+                } ?: return@withContext null
+                tempCopyFile = copy
+                pfd = ParcelFileDescriptor.open(copy, ParcelFileDescriptor.MODE_READ_ONLY)
+                PdfRenderer(pfd)
+            }
+
+            renderer.use { pdfRenderer ->
+                val totalSourcePages = pdfRenderer.pageCount
+                if (totalSourcePages <= 0) return@withContext null
+
+                val validPages = cleanRequested.filter { it in 1..totalSourcePages }
+                if (validPages.isEmpty()) return@withContext null
+
+                val outFiles = mutableListOf<File>()
+                val outUris = mutableListOf<Uri>()
+                val outNames = mutableListOf<String>()
+                var totalBytes = 0L
+
+                val authority = "${context.packageName}.fileprovider"
+                for (oneBasedPage in validPages) {
+                    pdfRenderer.openPage(oneBasedPage - 1).use { srcPage ->
+                        val pageW = srcPage.width.coerceAtLeast(72)
+                        val pageH = srcPage.height.coerceAtLeast(72)
+
+                        val longestSide = max(pageW, pageH).toFloat()
+                        val scale = (MAX_RENDER_DIMENSION_PX / longestSide).coerceIn(1.0f, 2.2f)
+                        val bmpW = (pageW * scale).roundToInt().coerceAtLeast(72)
+                        val bmpH = (pageH * scale).roundToInt().coerceAtLeast(72)
+
+                        val bitmap = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
+                        try {
+                            Canvas(bitmap).drawColor(Color.WHITE)
+                            srcPage.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+
+                            val fileName = "video_${videoNumber}_page_${oneBasedPage}.jpg"
+                            val imgFile = File(outDir, fileName)
+                            if (imgFile.exists()) imgFile.delete()
+
+                            FileOutputStream(imgFile).use { fos ->
+                                bitmap.compress(Bitmap.CompressFormat.JPEG, IMAGE_JPEG_QUALITY, fos)
+                                fos.flush()
+                            }
+
+                            if (imgFile.exists() && imgFile.length() > 0L) {
+                                val contentUri = FileProvider.getUriForFile(context, authority, imgFile)
+                                outFiles.add(imgFile)
+                                outUris.add(contentUri)
+                                outNames.add(fileName)
+                                totalBytes += imgFile.length()
+                            }
+                        } finally {
+                            bitmap.recycle()
+                        }
+                    }
+                }
+
+                if (outUris.isEmpty()) return@withContext null
+
+                ExtractedPageImagesResult(
+                    files = outFiles,
+                    contentUris = outUris,
+                    displayNames = outNames,
+                    includedPages = validPages,
+                    totalSourcePages = totalSourcePages,
+                    totalSizeBytes = totalBytes
                 )
             }
         } catch (_: Exception) {
