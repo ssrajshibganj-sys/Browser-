@@ -78,6 +78,7 @@ data class ClaudeTtsBotState(
     val isRunning: Boolean = false,
     val isWatchingClaude: Boolean = false,
     val currentStep: BotStep = BotStep.IDLE,
+    val selectedStartStage: Int = 1,
     val resumeCheckpoint: BotCheckpoint = BotCheckpoint.NONE,
     val pausedAtStepLabel: String = "",
     val statusMessage: String = "Upload a PDF in PDF Folder & tap Run Full Bot.",

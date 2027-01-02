@@ -89,7 +89,7 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
         const val AI_STUDIO_DEFAULT_URL = "https://aistudio.google.com/prompts/new_chat"
         const val GEMINI_DEFAULT_URL = "https://gemini.google.com/app"
         const val ARENA_DEFAULT_URL = "https://arena.ai"
-        private const val BOT_JS_VERSION = 11
+        private const val BOT_JS_VERSION = 12
         private const val BOT_PREFS_NAME = "flowra_bot_prefs"
         private const val KEY_CLAUDE_PROMPT_SCRIPT = "claude_prompt_script"
         private const val KEY_ARENA_MAIN_PROMPT = "arena_main_prompt"
@@ -582,16 +582,45 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
     }
 
     /**
-     * Single unified entry point for the ONE "Run Full Bot" / "Resume Bot" button:
-     * - If stopped/paused mid-way at a saved checkpoint (and forceRestartFromStep1 == false):
-     *   Resumes seamlessly from that exact checkpoint without repeating finished stages!
-     * - Otherwise starts fresh from Step 1 (Claude PDF + Claude Script -> AI Studio TTS -> Gemini SRT -> Arena.ai).
+     * Single-select starting stage (1..12) from the Full Automation Pipeline circles.
+     * Selecting any stage automatically deselects the previous stage and clears any old
+     * pause checkpoint so tapping Run starts cleanly from that exact stage through Stage 12.
+     */
+    fun selectStartStage(stage: Int) {
+        val clamped = stage.coerceIn(1, 12)
+        _state.update {
+            it.copy(
+                selectedStartStage = clamped,
+                resumeCheckpoint = BotCheckpoint.NONE,
+                pausedAtStepLabel = ""
+            )
+        }
+    }
+
+    /**
+     * Single unified entry point for the ONE "Run Full Bot" / "Run From Step N" / "Resume Bot" button:
+     * - If forceRestartFromStep1 == true: resets selectedStartStage to 1 and runs from Step 1.
+     * - If user selected a specific pipeline circle (selectedStartStage in 2..12): starts directly
+     *   from that stage and runs all remaining stages through Step 12.
+     * - Else if stopped/paused mid-way at a saved checkpoint: resumes seamlessly from that checkpoint.
+     * - Otherwise starts fresh from Step 1.
      */
     fun runFullBot(webViewManager: WebViewManager, forceRestartFromStep1: Boolean = false) {
         if (forceRestartFromStep1) {
-            _state.update { it.copy(resumeCheckpoint = BotCheckpoint.NONE, pausedAtStepLabel = "") }
+            _state.update {
+                it.copy(
+                    selectedStartStage = 1,
+                    resumeCheckpoint = BotCheckpoint.NONE,
+                    pausedAtStepLabel = ""
+                )
+            }
         }
         val current = _state.value
+
+        if (!forceRestartFromStep1 && current.selectedStartStage > 1) {
+            startFromPipelineStage(webViewManager, current.selectedStartStage)
+            return
+        }
 
         // Resume directly from exact saved checkpoint if paused mid-pipeline!
         if (!forceRestartFromStep1 && current.resumeCheckpoint != BotCheckpoint.NONE) {
@@ -677,6 +706,156 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                 throw e
             } catch (e: Exception) {
                 failBot("Bot start failed: ${e.message ?: "Unknown error"}")
+            }
+        }
+    }
+
+    /**
+     * Launches the automation pipeline starting at ANY user-selected circle (1..12) and
+     * sequentially runs all remaining stages through Step 12.
+     */
+    fun startFromPipelineStage(webViewManager: WebViewManager, stage: Int) {
+        val targetStage = stage.coerceIn(1, 12)
+        appendLog("Starting automation directly from Pipeline Step $targetStage -> Step 12...")
+        when (targetStage) {
+            1 -> startPdfFullAutomation(webViewManager)
+            2 -> copyFromClaudeAndRunNow(webViewManager)
+            in 3..7 -> {
+                activeJob?.cancel()
+                activeJob = botScope.launch {
+                    try {
+                        _state.update {
+                            it.copy(
+                                isRunning = true,
+                                isWatchingClaude = false,
+                                errorMessage = null
+                            )
+                        }
+                        syncBackgroundKeepAlive(webViewManager)
+                        var scriptToUse = _state.value.capturedScript.trim()
+                        if (targetStage < 7 && scriptToUse.isBlank()) {
+                            // Try reading latest script automatically from open Claude tab or clipboard
+                            val claudeTabId = webViewManager.tabsState.value.firstOrNull { isClaudeUrl(it.url) }?.id
+                            val claudeWv = claudeTabId?.let { webViewManager.getWebViewForTab(it) }
+                            if (claudeWv != null) {
+                                ensureBotScriptInjected(claudeWv)
+                                val snap = inspectClaude(claudeWv)
+                                val pulled = snap?.optString("fullScript", "")?.trim().orEmpty()
+                                val fullMsg = snap?.optString("fullMessageText", "")?.trim().orEmpty()
+                                if (pulled.length >= 15) {
+                                    scriptToUse = pulled
+                                    captureVideoPagesFromClaudeText(fullMsg, pulled)
+                                    appendLog("Auto-loaded latest script (${pulled.length} chars) from Claude tab for Step $targetStage.")
+                                }
+                            }
+                            if (scriptToUse.isBlank()) {
+                                val clip = readAndroidClipboard().trim()
+                                if (clip.length >= 15) {
+                                    scriptToUse = clip
+                                    appendLog("Using script from clipboard (${clip.length} chars) for Step $targetStage.")
+                                }
+                            }
+                        }
+                        if (targetStage < 7 && scriptToUse.isBlank()) {
+                            failBot("No script available for Step $targetStage. Select Step 2 to copy from Claude, or paste a script first.")
+                            return@launch
+                        }
+                        if (scriptToUse.isNotBlank() && _state.value.detectedVideoPagesSpec.isBlank()) {
+                            captureVideoPagesFromClaudeText(scriptToUse, scriptToUse)
+                        }
+                        executeFullAutomationPipeline(
+                            webViewManager = webViewManager,
+                            rawScript = scriptToUse,
+                            startAtStage = targetStage
+                        )
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        failBot("Pipeline Step $targetStage failed: ${e.message ?: "Unknown error"}")
+                    }
+                }
+            }
+            in 8..10 -> {
+                val audioDownload: BotCompletedDownload? = if (targetStage < 10) {
+                    val uriStr = _state.value.downloadedAudioUri
+                    val name = _state.value.downloadedAudioName.ifBlank { "generated_audio.wav" }
+                    if (uriStr.isBlank()) {
+                        failBot("No downloaded WAV audio yet for Step $targetStage. Select Step 7 to download audio from AI Studio first.")
+                        return
+                    }
+                    val parsed = try {
+                        Uri.parse(uriStr)
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (parsed == null) {
+                        failBot("Saved audio URI is invalid. Please re-run from Step 7.")
+                        return
+                    }
+                    BotCompletedDownload(name, "audio/wav", parsed, 0L)
+                } else {
+                    null
+                }
+                activeJob?.cancel()
+                activeJob = botScope.launch {
+                    try {
+                        _state.update {
+                            it.copy(
+                                isRunning = true,
+                                isWatchingClaude = false,
+                                errorMessage = null
+                            )
+                        }
+                        syncBackgroundKeepAlive(webViewManager)
+                        executeGeminiSrtStage(
+                            webViewManager = webViewManager,
+                            audioDownload = audioDownload,
+                            startAtStage = targetStage
+                        )
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        failBot("Pipeline Step $targetStage failed: ${e.message ?: "Unknown error"}")
+                    }
+                }
+            }
+            in 11..12 -> {
+                var srtText = _state.value.geminiOutputText.trim()
+                val title = _state.value.geminiOutputTitle.ifBlank { "WORD_TIMING.json" }
+                if (srtText.isBlank()) {
+                    val clip = readAndroidClipboard().trim()
+                    if (clip.length >= 20) {
+                        srtText = clip
+                        appendLog("Using SRT/JSON from clipboard (${clip.length} chars) for Arena.ai Step $targetStage.")
+                    }
+                }
+                if (srtText.isBlank()) {
+                    failBot("No copied SRT/JSON output yet for Step $targetStage. Select Step 10 to copy from Gemini first.")
+                    return
+                }
+                activeJob?.cancel()
+                activeJob = botScope.launch {
+                    try {
+                        _state.update {
+                            it.copy(
+                                isRunning = true,
+                                isWatchingClaude = false,
+                                errorMessage = null
+                            )
+                        }
+                        syncBackgroundKeepAlive(webViewManager)
+                        executeArenaStage(
+                            webViewManager = webViewManager,
+                            srtOrJsonText = srtText,
+                            outputTitle = title,
+                            startAtStage = targetStage
+                        )
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        failBot("Pipeline Step $targetStage failed: ${e.message ?: "Unknown error"}")
+                    }
+                }
             }
         }
     }
@@ -951,40 +1130,68 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                         return@launch
                     }
                     appendLog("Pasted Claude Script (${customPrompt.length} chars) into Claude.")
-                    // Dismiss soft keyboard cleanly so the orange Send arrow button is fully unobstructed & never shifts
+                    // Verify ProseMirror actually rendered/enabled the orange Send button; wake EditorState if needed!
+                    val postTypeComp = evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeInspectComposer($quotedPdfName)")
+                    if (postTypeComp?.optBoolean("hasSendButton", false) != true) {
+                        appendLog("Waking Claude editor state so orange Send arrow appears...")
+                        evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeWakeComposer()")
+                        delay(450L)
+                    }
+                    // Dismiss soft keyboard cleanly so the orange Send arrow button is unobstructed & settled
                     evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeBlurKeyboard()")
                     hideSoftKeyboard(claudeWebView)
-                    delay(550L)
+                    delay(450L)
                 }
 
                 // Wait for Claude's orange upward-arrow (↑) Send button to become enabled & click it (ZERO Enter/Backspace spam!)
                 var sentOk = false
                 var uploadWaitTicks = 0
                 var loggedOrangeButtonOnce = false
-                for (attempt in 0 until 75) {
+                var loggedDiagnosticsOnce = false
+                for (attempt in 0 until 95) {
                     ensureBotScriptInjected(claudeWebView)
                     val preComp = evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeInspectComposer($quotedPdfName)")
                     val isUploadingNow = preComp?.optBoolean("isUploading", false) == true
+                    val hasAttNow = preComp?.optBoolean("hasAttachment", false) == true
+                    val hasSendNow = preComp?.optBoolean("hasSendButton", false) == true
                     val sendEnabledNow = preComp?.optBoolean("sendEnabled", false) == true
-                    if (isUploadingNow && !sendEnabledNow && uploadWaitTicks < 22) {
+                    val alreadyStreamingNow = preComp?.optBoolean("isStreaming", false) == true
+                    val prePath = preComp?.optString("pathname", "") ?: ""
+                    if (alreadyStreamingNow || (baselinePathname.contains("/new") && prePath.contains("/chat/"))) {
+                        sentOk = true
+                        break
+                    }
+
+                    // Large 20+ MB PDFs on slow mobile networks can take 30-90s to upload before Claude enables Send
+                    if ((isUploadingNow || (hasPdf && hasAttNow && !sendEnabledNow)) && uploadWaitTicks < 90) {
                         uploadWaitTicks++
-                        if (uploadWaitTicks % 4 == 1) {
+                        if (uploadWaitTicks % 5 == 1) {
                             _state.update {
-                                it.copy(statusMessage = "Uploading $pdfName to Claude...")
+                                it.copy(statusMessage = "Uploading $pdfName to Claude... (${uploadWaitTicks}s)")
                             }
+                        }
+                        if (!hasSendNow && uploadWaitTicks % 6 == 3 && customPrompt.isNotBlank()) {
+                            evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeWakeComposer()")
                         }
                         delay(1000L)
                         continue
                     }
 
-                    // Keep soft keyboard hidden so native touch coordinates match the orange Send button 1:1
-                    if (attempt % 3 == 0) {
-                        evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeBlurKeyboard()")
-                        hideSoftKeyboard(claudeWebView)
-                        delay(180L)
+                    if (!hasSendNow && customPrompt.isNotBlank() && attempt % 3 == 1) {
+                        evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeWakeComposer()")
+                        delay(350L)
                     }
 
+                    // Always blur + hide soft keyboard BEFORE measuring/clicking so coordinates NEVER shift!
+                    evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeBlurKeyboard()")
+                    hideSoftKeyboard(claudeWebView)
+                    delay(300L)
+
                     val sendRes = evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeClickSendButton()")
+                    if (sendRes?.optBoolean("isStop", false) == true) {
+                        sentOk = true
+                        break
+                    }
                     val clickedSend = sendRes?.optBoolean("ok", false) == true
                     if (sendRes != null && !loggedOrangeButtonOnce && sendRes.optDouble("x", 0.0) > 0.0) {
                         loggedOrangeButtonOnce = true
@@ -993,29 +1200,44 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                     }
 
                     if (clickedSend) {
-                        delay(900L)
+                        // Give Claude 1.6s to transition from /new -> /chat/ or show Stop button (large PDFs take a moment)
+                        delay(1600L)
                         val postState = inspectClaude(claudeWebView)
                         val postComp = evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeInspectComposer($quotedPdfName)")
-                        val startedStreaming = postState?.optBoolean("isStreaming", false) == true
+                        val startedStreaming = postState?.optBoolean("isStreaming", false) == true ||
+                            postComp?.optBoolean("isStreaming", false) == true ||
+                            postComp?.optBoolean("hasStopButton", false) == true
+                        val sendDisappeared = postComp?.optBoolean("hasSendButton", true) == false
                         val promptCleared = customPrompt.isNotBlank() && (postComp?.optInt("promptLength", 1) ?: 1) == 0
                         val msgIncreased = (postState?.optInt("messageCount", 0) ?: 0) > baselineMsgCount
                         val postPath = postComp?.optString("pathname", "") ?: ""
                         val urlChangedToChat = baselinePathname.contains("/new") && postPath.contains("/chat/")
-                        if (startedStreaming || promptCleared || msgIncreased || urlChangedToChat) {
+                        if (startedStreaming || sendDisappeared || promptCleared || msgIncreased || urlChangedToChat) {
                             sentOk = true
                             break
                         }
-                        if (sendRes != null && sendRes.optDouble("x", 0.0) > 0.0) {
-                            appendLog("Tapping Claude orange Send button directly via native touch...")
-                            ensureTabFocusedForTouch(webViewManager, claudeTabId)
-                            hideSoftKeyboard(claudeWebView)
-                            delay(150L)
-                            performNativeWebViewTap(claudeWebView, sendRes)
-                            delay(1000L)
+
+                        // Escalate with a SINGLE native Android touch tap at FRESH post-blur coordinates!
+                        ensureTabFocusedForTouch(webViewManager, claudeTabId)
+                        evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeBlurKeyboard()")
+                        hideSoftKeyboard(claudeWebView)
+                        delay(350L)
+                        val freshCoords = evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeGetSendButtonCoords()")
+                        if (freshCoords?.optBoolean("isStop", false) == true) {
+                            sentOk = true
+                            break
+                        }
+                        if (freshCoords?.optBoolean("ok", false) == true && freshCoords.optDouble("x", 0.0) > 0.0) {
+                            appendLog("Tapping Claude orange Send button directly at fresh (${freshCoords.optDouble("x", 0.0).toInt()}, ${freshCoords.optDouble("y", 0.0).toInt()})...")
+                            performNativeWebViewTap(claudeWebView, freshCoords)
+                            delay(1600L)
                             val postNative = inspectClaude(claudeWebView)
                             val postNativeComp = evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeInspectComposer($quotedPdfName)")
                             val nativePath = postNativeComp?.optString("pathname", "") ?: ""
                             if (postNative?.optBoolean("isStreaming", false) == true ||
+                                postNativeComp?.optBoolean("isStreaming", false) == true ||
+                                postNativeComp?.optBoolean("hasStopButton", false) == true ||
+                                postNativeComp?.optBoolean("hasSendButton", true) == false ||
                                 (customPrompt.isNotBlank() && (postNativeComp?.optInt("promptLength", 1) ?: 1) == 0) ||
                                 (postNative?.optInt("messageCount", 0) ?: 0) > baselineMsgCount ||
                                 (baselinePathname.contains("/new") && nativePath.contains("/chat/"))
@@ -1025,10 +1247,24 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                             }
                         }
                     }
+
+                    if (!loggedDiagnosticsOnce && attempt >= 3) {
+                        loggedDiagnosticsOnce = true
+                        val diag = evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeInspectSendDiagnostics()")
+                        val summary = diag?.optString("summary", "") ?: ""
+                        if (summary.isNotBlank()) {
+                            appendLog("Claude Send check: $summary")
+                        }
+                    }
                     delay(1000L)
                 }
 
                 if (!sentOk) {
+                    val diag = evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeInspectSendDiagnostics()")
+                    val summary = diag?.optString("summary", "") ?: ""
+                    if (summary.isNotBlank()) {
+                        appendLog("Claude Send diagnostics: $summary", isError = true)
+                    }
                     failBot("Uploaded PDF & prompt to Claude, but could not trigger the orange Send arrow button.")
                     return@launch
                 }
@@ -1299,26 +1535,36 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
 
     private suspend fun executeFullAutomationPipeline(
         webViewManager: WebViewManager,
-        rawScript: String
+        rawScript: String,
+        startAtStage: Int = 3
     ) {
         val script = sanitizeScriptText(rawScript)
-        copyToAndroidClipboard(script)
-
-        val words = script.split(Regex("\\s+")).count { it.isNotBlank() }
-        _state.update {
-            it.copy(
-                isRunning = true,
-                isWatchingClaude = false,
-                currentStep = BotStep.COPYING_SCRIPT,
-                resumeCheckpoint = BotCheckpoint.SCRIPT_CAPTURED,
-                capturedScript = script,
-                scriptWordCount = words,
-                statusMessage = "Copied Video ${it.videoNumber} script ($words words). Switching to AI Studio...",
-                errorMessage = null
-            )
+        if (script.isNotBlank()) {
+            copyToAndroidClipboard(script)
+            val words = script.split(Regex("\\s+")).count { it.isNotBlank() }
+            _state.update {
+                it.copy(
+                    isRunning = true,
+                    isWatchingClaude = false,
+                    currentStep = BotStep.COPYING_SCRIPT,
+                    resumeCheckpoint = BotCheckpoint.SCRIPT_CAPTURED,
+                    capturedScript = script,
+                    scriptWordCount = words,
+                    statusMessage = "Copied Video ${it.videoNumber} script ($words words). Switching to AI Studio...",
+                    errorMessage = null
+                )
+            }
+            appendLog("Copied script ($words words / ${script.length} chars) to clipboard.")
+        } else {
+            _state.update {
+                it.copy(
+                    isRunning = true,
+                    isWatchingClaude = false,
+                    errorMessage = null
+                )
+            }
         }
         syncBackgroundKeepAlive(webViewManager)
-        appendLog("Copied script ($words words / ${script.length} chars) to clipboard.")
 
         // =====================================================================
         // STAGE A: GOOGLE AI STUDIO -> MODEL -> VOICE -> STYLE -> RUN -> PAUSE -> DOWNLOAD
@@ -1345,9 +1591,9 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
 
         waitForPageReady(aiWebView) { isAiStudioUrl(it) }
         var currentScreen = inspectAiStudioScreen(aiWebView)
-        appendLog("AI Studio screen detected: $currentScreen")
+        appendLog("AI Studio screen detected: $currentScreen (starting at Pipeline Step $startAtStage)")
 
-        if (currentScreen == "OTHER_AI_STUDIO_PAGE" || currentScreen == "UNKNOWN") {
+        if (startAtStage <= 3 && (currentScreen == "OTHER_AI_STUDIO_PAGE" || currentScreen == "UNKNOWN")) {
             appendLog("Not on AI Studio Playground — navigating to Playground...")
             withContext(Dispatchers.Main.immediate) {
                 aiWebView.loadUrl(AI_STUDIO_DEFAULT_URL)
@@ -1358,8 +1604,8 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
             appendLog("AI Studio screen after opening Playground: $currentScreen")
         }
 
-        // Steps 3-5: Select Gemini 3.8 Flash TTS if not already in Speech Landing / Dialog Editor
-        if (currentScreen != "DIALOG_EDITOR" && currentScreen != "SPEECH_LANDING" && currentScreen != "SPEAKER_SETTINGS") {
+        // Pipeline Step 3: Select Gemini 3.8 Flash TTS if starting at Stage <= 3
+        if (startAtStage <= 3 && currentScreen != "DIALOG_EDITOR" && currentScreen != "SPEECH_LANDING" && currentScreen != "SPEAKER_SETTINGS") {
             if (currentScreen != "MODEL_SELECTION" && currentScreen != "RUN_SETTINGS_OPEN") {
                 updateStep(BotStep.OPENING_RUN_SETTINGS, "Tapping top-right Run settings icon...")
                 val openedSettings = runActionWithVerifiedTransition(
@@ -1450,9 +1696,9 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
             }
         }
 
-        // Step 6: Tap "+ Create new dialog"
+        // Pipeline Step 4: Tap "+ Create new dialog"
         currentScreen = inspectAiStudioScreen(aiWebView)
-        if (currentScreen != "DIALOG_EDITOR" && currentScreen != "SPEAKER_SETTINGS") {
+        if (startAtStage <= 4 && currentScreen != "DIALOG_EDITOR" && currentScreen != "SPEAKER_SETTINGS") {
             updateStep(BotStep.CREATING_NEW_DIALOG, "Tapping Create new dialog...")
             val createdDialog = runActionWithVerifiedTransition(
                 webView = aiWebView,
@@ -1471,7 +1717,8 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
             delay(700L)
         }
 
-        // Step 7: Change Speaker 1 Voice -> "Algenib" (before pasting!)
+        // Pipeline Step 5: Change Speaker 1 Voice -> "Algenib" & Style -> "Friendly"
+        if (startAtStage <= 5) {
         val voiceName = _state.value.targetVoiceName
         val safeVoice = JSONObject.quote(voiceName)
         val voiceAlreadyOk = evalBotJson(aiWebView, "window.__FlowraTtsBot.aiStudioIsVoiceActive($safeVoice)")?.optBoolean("ok", false) == true
@@ -1573,8 +1820,10 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
         } else {
             appendLog("Voice style is already '$styleName'.")
         }
+        } // end startAtStage <= 5
 
-        // Step 9: Paste copied script into speech text box
+        // Pipeline Step 6: Paste copied script & click bottom-right "Run" button
+        if (startAtStage <= 6) {
         updateStep(BotStep.PASTING_SCRIPT, "Pasting Video ${_state.value.videoNumber} script into speech box...")
         val quotedScript = JSONObject.quote(script)
         var pastedAndReady = false
@@ -1669,11 +1918,12 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
             return
         }
         appendLog("Clicked Run! Waiting for FULL voice generation & active Download button...")
+        } // end startAtStage <= 6
 
-        // Step 11: Auto-pause playback silently & WAIT until full voice synthesis finishes AND Download (↓) is ACTIVE!
+        // Pipeline Step 7: Auto-pause playback silently & WAIT until full voice synthesis finishes AND Download (↓) is ACTIVE!
         updateStep(BotStep.WAITING_AND_PAUSING_AUDIO, "Generating full voice (auto-pausing playback, waiting for Download button)...")
         var sawGenerating = false
-        var sawFreshOrPaused = false
+        var sawFreshOrPaused = startAtStage >= 7
         var readyStableTicks = 0
         var lastDurationSec = 0
         var lastDurationText = "0:00"
@@ -1848,7 +2098,8 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
 
     private suspend fun executeGeminiSrtStage(
         webViewManager: WebViewManager,
-        audioDownload: BotCompletedDownload
+        audioDownload: BotCompletedDownload?,
+        startAtStage: Int = 8
     ) {
         // Step 13: Switch to Gemini tab (or open gemini.google.com if not open)
         updateStep(BotStep.SWITCHING_TO_GEMINI, "Switching to Gemini tab...")
@@ -1874,42 +2125,44 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
         waitForPageReady(geminiWebView) { isGeminiUrl(it) }
         delay(600L)
 
-        // Step 14: Open top-left sidebar menu (=) -> tap pinned "Srt file" chat
+        // Pipeline Step 8: Open top-left sidebar menu (=) -> tap pinned "Srt file" chat
         val chatName = _state.value.geminiChatName
         val safeChatName = JSONObject.quote(chatName)
-        updateStep(BotStep.OPENING_GEMINI_SRT_CHAT, "Opening Gemini menu & pinned '$chatName' chat...")
+        if (startAtStage <= 8) {
+            updateStep(BotStep.OPENING_GEMINI_SRT_CHAT, "Opening Gemini menu & pinned '$chatName' chat...")
 
-        val openedSidebar = runActionWithVerifiedTransition(
-            webView = geminiWebView,
-            jsAction = "window.__FlowraTtsBot.geminiClickSidebarMenu()",
-            stepLabel = "Gemini sidebar menu",
-            maxAttempts = 8,
-            verifyDelayMs = 650L
-        ) {
-            evalBotJson(geminiWebView, "window.__FlowraTtsBot.geminiInspectScreen()")?.optBoolean("sidebarOpen", false) == true
-        }
-        if (!openedSidebar) {
-            failBot("Could not open Gemini left sidebar menu.")
-            return
-        }
-        appendLog("Opened Gemini sidebar menu.")
-        delay(450L)
+            val openedSidebar = runActionWithVerifiedTransition(
+                webView = geminiWebView,
+                jsAction = "window.__FlowraTtsBot.geminiClickSidebarMenu()",
+                stepLabel = "Gemini sidebar menu",
+                maxAttempts = 8,
+                verifyDelayMs = 650L
+            ) {
+                evalBotJson(geminiWebView, "window.__FlowraTtsBot.geminiInspectScreen()")?.optBoolean("sidebarOpen", false) == true
+            }
+            if (!openedSidebar) {
+                failBot("Could not open Gemini left sidebar menu.")
+                return
+            }
+            appendLog("Opened Gemini sidebar menu.")
+            delay(450L)
 
-        val openedChat = runActionWithVerifiedTransition(
-            webView = geminiWebView,
-            jsAction = "window.__FlowraTtsBot.geminiClickPinnedChat($safeChatName)",
-            stepLabel = "Pinned '$chatName' chat",
-            maxAttempts = 8,
-            verifyDelayMs = 750L
-        ) {
-            evalBotJson(geminiWebView, "window.__FlowraTtsBot.geminiInspectScreen()")?.optBoolean("sidebarOpen", true) == false
+            val openedChat = runActionWithVerifiedTransition(
+                webView = geminiWebView,
+                jsAction = "window.__FlowraTtsBot.geminiClickPinnedChat($safeChatName)",
+                stepLabel = "Pinned '$chatName' chat",
+                maxAttempts = 8,
+                verifyDelayMs = 750L
+            ) {
+                evalBotJson(geminiWebView, "window.__FlowraTtsBot.geminiInspectScreen()")?.optBoolean("sidebarOpen", true) == false
+            }
+            if (!openedChat) {
+                failBot("Could not find or open pinned chat '$chatName' in Gemini sidebar.")
+                return
+            }
+            appendLog("Opened pinned Gemini chat '$chatName'.")
+            delay(1400L) // Let chat history load cleanly
         }
-        if (!openedChat) {
-            failBot("Could not find or open pinned chat '$chatName' in Gemini sidebar.")
-            return
-        }
-        appendLog("Opened pinned Gemini chat '$chatName'.")
-        delay(1400L) // Let chat history load cleanly
 
         // Record full DOM baseline before uploading & sending so we reliably detect the NEW output even when old turns scroll out of view!
         ensureBotScriptInjected(geminiWebView)
@@ -1923,9 +2176,18 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
         val baselineLastCardSig = baselineChat?.optString("lastCardSignature", "") ?: ""
         val baselineLastCodeSig = baselineChat?.optString("lastCodeSignature", "") ?: ""
 
-        // Step 15: Silently auto-upload the downloaded audio file via WebView file-chooser hook!
-        updateStep(BotStep.UPLOADING_AUDIO_TO_GEMINI, "Uploading ${audioDownload.fileName} to Gemini...")
-        armPendingAutoUploadUri(audioDownload.uri)
+        var detectedHasNewCard = false
+        var detectedViewerOpen = false
+        var detectedHasNewInlineCode = false
+
+        // Pipeline Step 9: Upload WAV & send "Do same as before" -> wait for Gemini SRT/JSON
+        if (startAtStage <= 9) {
+            if (audioDownload == null) {
+                failBot("No downloaded audio file available to upload to Gemini.")
+                return
+            }
+            updateStep(BotStep.UPLOADING_AUDIO_TO_GEMINI, "Uploading ${audioDownload.fileName} to Gemini...")
+            armPendingAutoUploadUri(audioDownload.uri)
 
         var fileUploaded = false
         try {
@@ -2042,9 +2304,6 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
         var stableCompleteTicks = 0
         var unchangedSnapshotTicks = 0
         var lastSnapshotKey = ""
-        var detectedHasNewCard = false
-        var detectedViewerOpen = false
-        var detectedHasNewInlineCode = false
 
         // Poll up to ~8 minutes (transcribing 5+ min audio takes ~30-180s)
         for (tick in 0 until 400) {
@@ -2117,8 +2376,20 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                 stableCompleteTicks = 0
             }
         }
+        } else {
+            // Pipeline Step 10 direct start: if Gemini is currently still generating, wait cleanly for it to stop!
+            var waitGuard = 0
+            while (waitGuard < 180) {
+                ensureBotScriptInjected(geminiWebView)
+                val st = evalBotJson(geminiWebView, "window.__FlowraTtsBot.geminiInspectChatState()")
+                if (st?.optBoolean("isGenerating", false) != true) break
+                _state.update { it.copy(statusMessage = "Waiting for Gemini to finish before copying...") }
+                delay(1200L)
+                waitGuard++
+            }
+        }
 
-        // Step 17: Open the latest file card (if not already open or inline) & copy COMPLETE untruncated content!
+        // Pipeline Step 10: Open the latest file card (if not already open or inline) & copy COMPLETE untruncated content!
         updateStep(BotStep.COPYING_GEMINI_JSON, "Opening & copying full SRT/JSON from Gemini...")
         ensureBotScriptInjected(geminiWebView)
         var currentState = evalBotJson(geminiWebView, "window.__FlowraTtsBot.geminiInspectChatState()")
@@ -2235,7 +2506,8 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
     private suspend fun executeArenaStage(
         webViewManager: WebViewManager,
         srtOrJsonText: String,
-        outputTitle: String
+        outputTitle: String,
+        startAtStage: Int = 11
     ) {
         val targetModel = _state.value.arenaTargetModel.ifBlank { "claude-sonnet-5.6" }
         val safeModel = JSONObject.quote(targetModel)
@@ -2264,6 +2536,8 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
         waitForPageReady(arenaWebView) { isArenaUrl(it) }
         delay(700L)
 
+        // Pipeline Step 11: Fresh New Chat + Code (</>) + claude-sonnet-5.6 (skipped when starting directly at Step 12!)
+        if (startAtStage <= 11) {
         // Step 21: Always ensure a fresh "New Chat" before selecting model & pasting SRT/JSON!
         updateStep(BotStep.OPENING_ARENA_NEW_CHAT, "Opening fresh New Chat on Arena.ai...")
         ensureBotScriptInjected(arenaWebView)
@@ -2361,8 +2635,9 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
             appendLog("Verified Code (</>) modality is active on Arena.ai.")
         }
         delay(450L)
+        } // end startAtStage <= 11
 
-        // Step 23: Paste full SRT/JSON immediately followed by the user's Main Prompt via CHUNKED JS transfer (never stalls on 80KB-200KB SRTs!)
+        // Pipeline Step 12: Paste full SRT/JSON immediately followed by the user's Main Prompt via CHUNKED JS transfer (never stalls on 80KB-200KB SRTs!)
         val mainPrompt = _state.value.arenaMainPrompt.trim()
         val combinedArenaText = if (mainPrompt.isNotBlank()) {
             "${srtOrJsonText.trim()}\n\n$mainPrompt"
@@ -2676,6 +2951,7 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                 isRunning = false,
                 isWatchingClaude = false,
                 currentStep = BotStep.COMPLETED_VIDEO_1,
+                selectedStartStage = 1,
                 resumeCheckpoint = BotCheckpoint.NONE,
                 pausedAtStepLabel = "",
                 completedCount = it.completedCount + 1,

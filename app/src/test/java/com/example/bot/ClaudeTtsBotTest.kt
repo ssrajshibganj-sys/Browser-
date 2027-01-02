@@ -137,6 +137,21 @@ class ClaudeTtsBotTest {
         bot.resetBot()
         assertEquals(BotCheckpoint.NONE, bot.state.value.resumeCheckpoint)
         assertFalse(bot.state.value.hasResumeCheckpoint)
+        assertEquals(1, bot.state.value.selectedStartStage)
+
+        // Verify single-select starting pipeline stage (1..12) & auto-deselection of previous stage
+        bot.selectStartStage(2)
+        assertEquals(2, bot.state.value.selectedStartStage)
+        bot.selectStartStage(7)
+        assertEquals(7, bot.state.value.selectedStartStage)
+        bot.selectStartStage(99)
+        assertEquals(12, bot.state.value.selectedStartStage)
+        bot.selectStartStage(0)
+        assertEquals(1, bot.state.value.selectedStartStage)
+        bot.selectStartStage(5)
+        assertEquals(5, bot.state.value.selectedStartStage)
+        bot.resetBot()
+        assertEquals(1, bot.state.value.selectedStartStage)
         webViewManager.closeAllTabsAndResetToStartPage()
     }
 
@@ -156,6 +171,22 @@ class ClaudeTtsBotTest {
         composeRule.onNodeWithTag("arena_video_pages_input").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("bot_run_full_button").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("gemini_json_output_section").performScrollTo().assertIsDisplayed()
+
+        // Verify single-select pipeline circles update Run button & auto-deselect previous circle
+        composeRule.onNodeWithTag("pipeline_stage_2").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Start: #2").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Run From Step 2").performScrollTo().assertIsDisplayed()
+
+        composeRule.onNodeWithTag("pipeline_stage_7").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Start: #7").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Run From Step 7").performScrollTo().assertIsDisplayed()
+
+        composeRule.onNodeWithTag("pipeline_stage_1").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Start: #1").performScrollTo().assertIsDisplayed()
+
         composeRule.onNodeWithTag("close_bot_sheet_button").performClick()
         composeRule.waitForIdle()
     }

@@ -46,6 +46,7 @@ import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.RadioButtonChecked
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SmartToy
@@ -101,6 +102,7 @@ import java.io.File
 import kotlin.math.roundToInt
 
 private data class PipelineStepDisplay(
+    val stageNumber: Int,
     val minStepNumber: Int,
     val maxStepNumber: Int,
     val title: String,
@@ -108,18 +110,18 @@ private data class PipelineStepDisplay(
 )
 
 private val FULL_PIPELINE_STEPS = listOf(
-    PipelineStepDisplay(1, 2, "1. PDF Folder + Claude Script -> Send", "Auto-uploads PDF, pastes prompt & taps Send arrow in Claude"),
-    PipelineStepDisplay(3, 3, "2. Copy script from Claude", "Waits for Claude reply & copies generated script"),
-    PipelineStepDisplay(4, 7, "3. AI Studio -> Gemini 3.8 Flash TTS", "Playground -> Run settings -> Audio -> gemini-3.8-flash-tts"),
-    PipelineStepDisplay(8, 8, "4. Create new dialog", "Opens Speech Dialog editor"),
-    PipelineStepDisplay(9, 10, "5. Voice: Algenib · Style: Friendly", "Changes Speaker 1 from Fola to Algenib & sets Friendly style"),
-    PipelineStepDisplay(11, 12, "6. Paste script & Run", "Pastes script into speech box & taps Run"),
-    PipelineStepDisplay(13, 14, "7. Auto-Pause & Download WAV", "Silences auto-play audio & downloads finished voice file"),
-    PipelineStepDisplay(15, 16, "8. Gemini -> Pinned 'Srt file' chat", "Switches to gemini.google.com & opens 'Srt file'"),
-    PipelineStepDisplay(17, 18, "9. Upload WAV & 'Do same as before'", "Auto-uploads audio, sends prompt & waits for SRT/JSON"),
-    PipelineStepDisplay(19, 19, "10. Open & Copy full SRT/JSON", "Opens WORD_TIMING/SRT & saves it in Bot section below"),
-    PipelineStepDisplay(20, 22, "11. Arena.ai -> New Chat + claude-sonnet-5.6", "Opens fresh New Chat & selects </> Code + claude-sonnet-5.6"),
-    PipelineStepDisplay(23, 25, "12. Paste SRT/JSON + Main Prompt + Page Images", "Pastes SRT/JSON + Main Prompt, uploads JPGs from Arena Page Images Folder & sends")
+    PipelineStepDisplay(1, 1, 2, "1. PDF Folder + Claude Script -> Send", "Auto-uploads PDF, pastes prompt & taps Send arrow in Claude"),
+    PipelineStepDisplay(2, 3, 3, "2. Copy script from Claude", "Waits for Claude reply & copies generated script"),
+    PipelineStepDisplay(3, 4, 7, "3. AI Studio -> Gemini 3.8 Flash TTS", "Playground -> Run settings -> Audio -> gemini-3.8-flash-tts"),
+    PipelineStepDisplay(4, 8, 8, "4. Create new dialog", "Opens Speech Dialog editor"),
+    PipelineStepDisplay(5, 9, 10, "5. Voice: Algenib · Style: Friendly", "Changes Speaker 1 from Fola to Algenib & sets Friendly style"),
+    PipelineStepDisplay(6, 11, 12, "6. Paste script & Run", "Pastes script into speech box & taps Run"),
+    PipelineStepDisplay(7, 13, 14, "7. Auto-Pause & Download WAV", "Silences auto-play audio & downloads finished voice file"),
+    PipelineStepDisplay(8, 15, 16, "8. Gemini -> Pinned 'Srt file' chat", "Switches to gemini.google.com & opens 'Srt file'"),
+    PipelineStepDisplay(9, 17, 18, "9. Upload WAV & 'Do same as before'", "Auto-uploads audio, sends prompt & waits for SRT/JSON"),
+    PipelineStepDisplay(10, 19, 19, "10. Open & Copy full SRT/JSON", "Opens WORD_TIMING/SRT & saves it in Bot section below"),
+    PipelineStepDisplay(11, 20, 22, "11. Arena.ai -> New Chat + claude-sonnet-5.6", "Opens fresh New Chat & selects </> Code + claude-sonnet-5.6"),
+    PipelineStepDisplay(12, 23, 25, "12. Paste SRT/JSON + Main Prompt + Page Images", "Pastes SRT/JSON + Main Prompt, uploads JPGs from Arena Page Images Folder & sends")
 )
 
 private const val BOT_HUD_PREFS = "flowra_bot_hud_prefs"
@@ -309,6 +311,7 @@ fun ClaudeTtsBotSheet(
     onRemoveArenaImage: (String) -> Unit,
     onClearArenaImages: () -> Unit,
     onRunFullBot: (forceRestartFromStep1: Boolean) -> Unit,
+    onSelectStartStage: (Int) -> Unit,
     onCapturedScriptChange: (String) -> Unit,
     onStopBot: () -> Unit,
     onResetBot: () -> Unit,
@@ -369,7 +372,7 @@ fun ClaudeTtsBotSheet(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "Video ${state.videoNumber} · ${state.targetVoiceName} · ${state.arenaTargetModel} · v11",
+                            text = "Video ${state.videoNumber} · ${state.targetVoiceName} · ${state.arenaTargetModel} · v12",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -868,7 +871,7 @@ fun ClaudeTtsBotSheet(
                         }
                     }
 
-                    // 2. ONE Single Unified Primary Action: Run Full Bot / Resume Bot / Stop Bot
+                    // 2. ONE Single Unified Primary Action: Run Full Bot / Run From Step N / Resume Bot / Stop Bot
                     if (state.isBusy) {
                         Button(
                             onClick = onStopBot,
@@ -882,6 +885,61 @@ fun ClaudeTtsBotSheet(
                             Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(20.dp))
                             Spacer(modifier = Modifier.width(8.dp))
                             Text("Stop Running Bot", fontWeight = FontWeight.Bold)
+                        }
+                    } else if (state.selectedStartStage > 1) {
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Button(
+                                onClick = {
+                                    onRunFullBot(false)
+                                    onDismiss()
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = ChromeEmeraldShield),
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(52.dp)
+                                    .testTag("bot_run_full_button")
+                            ) {
+                                Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "Run From Step ${state.selectedStartStage}",
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = "Selected start: Step ${state.selectedStartStage} -> Step 12",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = ChromeEmeraldShield,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                OutlinedButton(
+                                    onClick = { onSelectStartStage(1) },
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    modifier = Modifier
+                                        .height(34.dp)
+                                        .testTag("bot_reset_start_step_button")
+                                ) {
+                                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(14.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("Reset Step 1", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
                         }
                     } else if (state.hasResumeCheckpoint) {
                         Column(
@@ -1110,11 +1168,31 @@ fun ClaudeTtsBotSheet(
                         }
                     }
 
-                    // 5. Full Automation Pipeline Steps
-                    Text(
-                        text = "Full Automation Pipeline",
-                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
-                    )
+                    // 5. Full Automation Pipeline Steps (Single-Select Starting Circles 1..12)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Full Automation Pipeline",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
+                            )
+                            Text(
+                                text = "Tap any circle to start automation from that step",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Start: #${state.selectedStartStage}",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                            color = ChromeEmeraldShield,
+                            modifier = Modifier.testTag("pipeline_selected_start_label")
+                        )
+                    }
                     Surface(
                         shape = RoundedCornerShape(16.dp),
                         color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -1126,7 +1204,7 @@ fun ClaudeTtsBotSheet(
                                 shape = RoundedCornerShape(16.dp)
                             )
                     ) {
-                        Column(modifier = Modifier.padding(14.dp)) {
+                        Column(modifier = Modifier.padding(10.dp)) {
                             FULL_PIPELINE_STEPS.forEachIndexed { index, stepItem ->
                                 val isCompleted =
                                     state.currentStep == BotStep.COMPLETED_VIDEO_1 ||
@@ -1134,43 +1212,91 @@ fun ClaudeTtsBotSheet(
                                 val isActive =
                                     state.isBusy &&
                                         state.currentStep.stepNumber in stepItem.minStepNumber..stepItem.maxStepNumber
+                                val isSelectedStart = !state.isBusy && state.selectedStartStage == stepItem.stageNumber
+                                val isSkippedBeforeStart = !state.isBusy && stepItem.stageNumber < state.selectedStartStage
 
                                 Row(
                                     verticalAlignment = Alignment.Top,
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(vertical = 5.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(
+                                            if (isSelectedStart) {
+                                                ChromeEmeraldShield.copy(alpha = 0.13f)
+                                            } else {
+                                                Color.Transparent
+                                            }
+                                        )
+                                        .clickable(
+                                            enabled = !state.isBusy,
+                                            onClick = { onSelectStartStage(stepItem.stageNumber) }
+                                        )
+                                        .padding(horizontal = 6.dp, vertical = 6.dp)
+                                        .testTag("pipeline_stage_${stepItem.stageNumber}")
                                 ) {
                                     when {
                                         isCompleted -> Icon(
                                             imageVector = Icons.Default.CheckCircle,
-                                            contentDescription = null,
+                                            contentDescription = "Step ${stepItem.stageNumber} completed",
                                             tint = ChromeEmeraldShield,
-                                            modifier = Modifier.size(18.dp)
+                                            modifier = Modifier.size(20.dp)
                                         )
                                         isActive -> CircularProgressIndicator(
                                             strokeWidth = 2.dp,
-                                            modifier = Modifier.size(18.dp)
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                        isSelectedStart -> Icon(
+                                            imageVector = Icons.Default.RadioButtonChecked,
+                                            contentDescription = "Start from step ${stepItem.stageNumber}",
+                                            tint = ChromeEmeraldShield,
+                                            modifier = Modifier.size(20.dp)
                                         )
                                         else -> Icon(
                                             imageVector = Icons.Default.RadioButtonUnchecked,
-                                            contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
-                                            modifier = Modifier.size(18.dp)
+                                            contentDescription = "Select step ${stepItem.stageNumber}",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(
+                                                alpha = if (isSkippedBeforeStart) 0.35f else 0.65f
+                                            ),
+                                            modifier = Modifier.size(20.dp)
                                         )
                                     }
                                     Spacer(modifier = Modifier.width(10.dp))
                                     Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = stepItem.title,
-                                            style = MaterialTheme.typography.bodyMedium.copy(
-                                                fontWeight = if (isActive || isCompleted) FontWeight.SemiBold else FontWeight.Normal
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Text(
+                                                text = stepItem.title,
+                                                style = MaterialTheme.typography.bodyMedium.copy(
+                                                    fontWeight = if (isActive || isCompleted || isSelectedStart) FontWeight.SemiBold else FontWeight.Normal
+                                                ),
+                                                color = if (isSkippedBeforeStart) {
+                                                    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.52f)
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurface
+                                                },
+                                                modifier = Modifier.weight(1f)
                                             )
-                                        )
+                                            if (isSelectedStart) {
+                                                Spacer(modifier = Modifier.width(6.dp))
+                                                Text(
+                                                    text = "START",
+                                                    style = MaterialTheme.typography.labelSmall.copy(
+                                                        fontWeight = FontWeight.Bold,
+                                                        fontSize = 10.sp
+                                                    ),
+                                                    color = ChromeEmeraldShield
+                                                )
+                                            }
+                                        }
                                         Text(
                                             text = stepItem.detail,
                                             style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(
+                                                alpha = if (isSkippedBeforeStart) 0.55f else 1f
+                                            )
                                         )
                                     }
                                 }

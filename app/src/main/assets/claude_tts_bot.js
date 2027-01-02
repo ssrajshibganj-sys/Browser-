@@ -1,5 +1,5 @@
 (function () {
-  var BOT_VERSION = 11;
+  var BOT_VERSION = 12;
   if (window.__FlowraTtsBot && window.__FlowraTtsBot.__version === BOT_VERSION) {
     return;
   }
@@ -301,6 +301,127 @@
     return Array.isArray(arr) ? arr.join('') : '';
   }
 
+  function findProseMirrorView(el) {
+    if (!el) return null;
+    try {
+      if (el.pmViewDesc && el.pmViewDesc.view && el.pmViewDesc.view.state && typeof el.pmViewDesc.view.dispatch === 'function') {
+        return el.pmViewDesc.view;
+      }
+      if (el.editor && el.editor.view && el.editor.view.state && typeof el.editor.view.dispatch === 'function') {
+        return el.editor.view;
+      }
+      var cur = el.parentElement;
+      var depth = 0;
+      while (cur && depth < 5) {
+        if (cur.pmViewDesc && cur.pmViewDesc.view && cur.pmViewDesc.view.state && typeof cur.pmViewDesc.view.dispatch === 'function') {
+          return cur.pmViewDesc.view;
+        }
+        if (cur.editor && cur.editor.view && cur.editor.view.state && typeof cur.editor.view.dispatch === 'function') {
+          return cur.editor.view;
+        }
+        cur = cur.parentElement;
+        depth++;
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  function insertTextIntoProseMirror(inputEl, str) {
+    if (!inputEl) return false;
+    var expectedMin = Math.min(8, str.trim().length);
+
+    // Method 1 (GOLD STANDARD for Claude TipTap/ProseMirror): Native EditorView transaction!
+    // Atomically updates ProseMirror EditorState + React state for ANY text length (even 50,000+ chars)
+    // WITHOUT triggering Claude's "PASTED" chip converter and WITHOUT desyncing React's empty check!
+    var pmView = findProseMirrorView(inputEl);
+    if (pmView) {
+      try {
+        var st = pmView.state;
+        var docSize = st && st.doc && st.doc.content ? st.doc.content.size : 0;
+        var tr = st.tr.insertText(str, 0, docSize);
+        pmView.dispatch(tr);
+        if (typeof pmView.focus === 'function') {
+          try { pmView.focus(); } catch (e) {}
+        }
+        if (normText(inputEl).length >= expectedMin) {
+          return true;
+        }
+      } catch (e) {}
+    }
+
+    // Method 2: Chunked document.execCommand('insertText') — flows cleanly through ProseMirror's
+    // beforeinput/DOMObserver pipeline without hitting Claude's huge-paste "PASTED" chip converter!
+    try {
+      inputEl.focus({ preventScroll: true });
+    } catch (e) {
+      try { inputEl.focus(); } catch (err) {}
+    }
+    try {
+      var sel = window.getSelection();
+      var rng = document.createRange();
+      rng.selectNodeContents(inputEl);
+      sel.removeAllRanges();
+      sel.addRange(rng);
+      try { document.execCommand('delete', false, null); } catch (e) {}
+
+      var chunkSize = 1500;
+      var allChunksOk = true;
+      for (var off = 0; off < str.length; off += chunkSize) {
+        var part = str.slice(off, off + chunkSize);
+        var chunkOk = false;
+        try {
+          chunkOk = document.execCommand('insertText', false, part);
+        } catch (e) {}
+        if (!chunkOk) {
+          allChunksOk = false;
+          break;
+        }
+      }
+      if (allChunksOk && normText(inputEl).length >= expectedMin) {
+        return true;
+      }
+    } catch (e) {}
+
+    // Method 3: Build clean <p> nodes (ProseMirror's exact paragraph schema) + wake DOMObserver
+    // with a real execCommand('insertText', false, ' ') at the end so ProseMirror syncs EditorState!
+    try {
+      while (inputEl.firstChild) {
+        inputEl.removeChild(inputEl.firstChild);
+      }
+      var lines = str.split('\n');
+      for (var li = 0; li < lines.length; li++) {
+        var p = document.createElement('p');
+        if (lines[li].length > 0) {
+          p.textContent = lines[li];
+        } else {
+          p.appendChild(document.createElement('br'));
+        }
+        inputEl.appendChild(p);
+      }
+      var lastNode = inputEl.lastChild || inputEl;
+      var selEnd = window.getSelection();
+      var endRange = document.createRange();
+      endRange.selectNodeContents(lastNode);
+      endRange.collapse(false);
+      selEnd.removeAllRanges();
+      selEnd.addRange(endRange);
+      try {
+        document.execCommand('insertText', false, ' ');
+      } catch (e) {}
+      try {
+        inputEl.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, composed: true, inputType: 'insertText', data: ' ' }));
+      } catch (e) {}
+      try {
+        inputEl.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: ' ' }));
+      } catch (e) {
+        inputEl.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+      }
+      return normText(inputEl).length >= expectedMin;
+    } catch (e) {}
+
+    return false;
+  }
+
   function setNativeInputValue(inputEl, text) {
     if (!inputEl) return false;
     var str = text == null ? '' : String(text);
@@ -369,6 +490,21 @@
       inputEl.getAttribute('contenteditable') === '' ||
       inputEl.getAttribute('role') === 'textbox'
     ) {
+      var isProseMirror =
+        (inputEl.classList && inputEl.classList.contains('ProseMirror')) ||
+        !!findProseMirrorView(inputEl);
+      if (isProseMirror) {
+        var pmOk = insertTextIntoProseMirror(inputEl, str);
+        try {
+          var smallPmData = str.length <= 1024 ? str : null;
+          inputEl.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: smallPmData }));
+        } catch (e) {
+          inputEl.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+        }
+        inputEl.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+        if (pmOk) return true;
+      }
+
       try {
         var selection = window.getSelection();
         var range = document.createRange();
@@ -376,54 +512,31 @@
         selection.removeAllRanges();
         selection.addRange(range);
 
-        // For large texts on ProseMirror/TipTap, synthetic ClipboardEvent('paste') is fastest & preserves exact structure
-        var pastedViaClipboard = false;
-        if (str.length >= 256 && typeof DataTransfer !== 'undefined' && typeof ClipboardEvent !== 'undefined') {
+        // For non-ProseMirror contenteditable editors (e.g. Gemini), chunked insertText or ClipboardEvent
+        var inserted = false;
+        try {
+          document.execCommand('selectAll', false, null);
+          inserted = document.execCommand('insertText', false, str);
+        } catch (e) {}
+
+        if (!inserted || normText(inputEl).length < Math.min(8, str.trim().length)) {
           try {
-            document.execCommand('delete', false, null);
-          } catch (e) {}
-          try {
-            var dtLarge = new DataTransfer();
-            dtLarge.setData('text/plain', str);
-            var pasteEvLarge = new ClipboardEvent('paste', {
-              bubbles: true,
-              cancelable: true,
-              composed: true,
-              clipboardData: dtLarge
-            });
-            inputEl.dispatchEvent(pasteEvLarge);
-            if (normText(inputEl).length >= Math.min(24, str.trim().length)) {
-              pastedViaClipboard = true;
+            if (typeof DataTransfer !== 'undefined' && typeof ClipboardEvent !== 'undefined') {
+              var dt = new DataTransfer();
+              dt.setData('text/plain', str);
+              var pasteEv = new ClipboardEvent('paste', {
+                bubbles: true,
+                cancelable: true,
+                composed: true,
+                clipboardData: dt
+              });
+              inputEl.dispatchEvent(pasteEv);
             }
           } catch (e) {}
         }
 
-        if (!pastedViaClipboard) {
-          var inserted = false;
-          try {
-            document.execCommand('selectAll', false, null);
-            inserted = document.execCommand('insertText', false, str);
-          } catch (e) {}
-
-          if (!inserted || normText(inputEl).length < Math.min(8, str.trim().length)) {
-            try {
-              if (typeof DataTransfer !== 'undefined' && typeof ClipboardEvent !== 'undefined') {
-                var dt = new DataTransfer();
-                dt.setData('text/plain', str);
-                var pasteEv = new ClipboardEvent('paste', {
-                  bubbles: true,
-                  cancelable: true,
-                  composed: true,
-                  clipboardData: dt
-                });
-                inputEl.dispatchEvent(pasteEv);
-              }
-            } catch (e) {}
-          }
-
-          if (normText(inputEl).length < Math.min(8, str.trim().length)) {
-            inputEl.textContent = str;
-          }
+        if (normText(inputEl).length < Math.min(8, str.trim().length)) {
+          inputEl.textContent = str;
         }
 
         try {
@@ -742,15 +855,15 @@
 
   function isOrangeTerracottaColor(bgStr) {
     var rgb = resolveCssColorRgba(bgStr);
-    if (!rgb || rgb.a < 140) return false;
-    // Claude's signature orange/terracotta Send button (#c6613f, #d97757, #b85d3b, #ae5630, #cc785c, oklch equivalent)
-    return rgb.r >= 130 && rgb.g >= 40 && rgb.g <= 185 && rgb.b <= 135 && (rgb.r - rgb.b) >= 35;
+    if (!rgb || rgb.a < 110) return false;
+    // Claude's signature orange/terracotta Send button (#c6613f, #d97757, #b85d3b, #ae5630, #cc785c, oklch/hsl/color(srgb) equivalents)
+    return rgb.r >= 120 && rgb.g >= 35 && rgb.g <= 195 && rgb.b <= 145 && (rgb.r - rgb.b) >= 30;
   }
 
   function isTerracottaOrAccentColor(bgStr) {
     if (isOrangeTerracottaColor(bgStr)) return true;
     var rgb = resolveCssColorRgba(bgStr);
-    if (!rgb || rgb.a < 160) return false;
+    if (!rgb || rgb.a < 145) return false;
     // High-contrast light/white button on dark theme
     if (rgb.r >= 200 && rgb.g >= 200 && rgb.b >= 200) return true;
     return false;
@@ -762,14 +875,23 @@
     var nodesToCheck = [el];
     try {
       if (el.firstElementChild) nodesToCheck.push(el.firstElementChild);
-      var inner = el.querySelectorAll ? el.querySelectorAll('div, span') : [];
+      var inner = el.querySelectorAll ? el.querySelectorAll('div, span, svg') : [];
       for (var k = 0; k < Math.min(inner.length, 6); k++) {
         nodesToCheck.push(inner[k]);
+      }
+      // Also inspect a tight wrapper parentElement (<= 76x76) in case Claude styles the orange pill on a wrapper div
+      var parent = el.parentElement;
+      if (parent && parent !== document.body) {
+        var pr = parent.getBoundingClientRect();
+        if (pr.width >= 24 && pr.width <= 76 && pr.height >= 24 && pr.height <= 76) {
+          nodesToCheck.push(parent);
+        }
       }
     } catch (e) {}
     for (var i = 0; i < nodesToCheck.length; i++) {
       try {
-        var bg = window.getComputedStyle(nodesToCheck[i]).backgroundColor || '';
+        var st = window.getComputedStyle(nodesToCheck[i]);
+        var bg = (st && st.backgroundColor) || '';
         if (isOrangeTerracottaColor(bg)) {
           return { isOrange: true, isAccent: true, bg: bg };
         }
@@ -782,15 +904,65 @@
     return result;
   }
 
+  function isClaudeCandidateDisplayed(el) {
+    if (!el || el.nodeType !== 1) return false;
+    var style;
+    try {
+      style = window.getComputedStyle(el);
+    } catch (e) {
+      return false;
+    }
+    if (!style || style.display === 'none' || style.visibility === 'hidden') {
+      return false;
+    }
+    var op = parseFloat(style.opacity || '1');
+    if (!isNaN(op) && op <= 0.05) return false;
+    var rect = el.getBoundingClientRect();
+    return rect.width >= 18 && rect.height >= 18;
+  }
+
+  function isClaudeStopButton(btn) {
+    if (!btn) return false;
+    var aria = (btn.getAttribute('aria-label') || '').toLowerCase();
+    var title = (btn.getAttribute('title') || '').toLowerCase();
+    var testId = (btn.getAttribute('data-testid') || '').toLowerCase();
+    var txt = normText(btn).toLowerCase();
+    return (
+      aria.indexOf('stop') !== -1 ||
+      title.indexOf('stop') !== -1 ||
+      testId.indexOf('stop') !== -1 ||
+      txt === 'stop' ||
+      txt === 'stop generating'
+    );
+  }
+
   /**
    * Finds Claude's orange upward-arrow (↑) Send button ANYWHERE on screen (whether keyboard is open
-   * or closed, whether composer is tall or short, whether aria/sr-only text says "Send message").
+   * or closed, whether disabled during upload or enabled, whether styled via oklch/rgb/parent wrapper,
+   * OR positioned immediately to the right of the microphone / model bar inside the composer).
    */
   function findClaudeSendArrowButton(composerRoot) {
     var inputEl = findClaudePromptInput();
     var inputRect = inputEl ? inputEl.getBoundingClientRect() : null;
-    // Search ALL visible buttons across the entire document so we find the orange ↑ button wherever it sits!
-    var allButtons = queryAllDeep('button, [role="button"]').filter(isVisible);
+    // Include buttons even if temporarily pointer-events:none while PDF uploads, so caller distinguishes disabled vs missing!
+    var allButtons = queryAllDeep('button, [role="button"]').filter(isClaudeCandidateDisplayed);
+
+    // Pre-locate the microphone / voice button inside the composer so we know the exact Send button neighbor!
+    var micRect = null;
+    for (var m = 0; m < allButtons.length; m++) {
+      var mb = allButtons[m];
+      var ma = (mb.getAttribute('aria-label') || '').toLowerCase();
+      var mt = (mb.getAttribute('title') || '').toLowerCase();
+      var mid = (mb.getAttribute('data-testid') || '').toLowerCase();
+      var mc = ma + ' ' + mt + ' ' + mid;
+      if (mc.indexOf('mic') !== -1 || mc.indexOf('dictat') !== -1 || mc.indexOf('voice') !== -1 || mc.indexOf('record') !== -1) {
+        var mr = mb.getBoundingClientRect();
+        if (mr.top >= 60 && mr.width >= 18 && mr.width <= 76) {
+          micRect = mr;
+          break;
+        }
+      }
+    }
 
     var best = null;
     var bestScore = 0;
@@ -798,10 +970,10 @@
     for (var i = 0; i < allButtons.length; i++) {
       var btn = allButtons[i];
       var r = btn.getBoundingClientRect();
-      // Icon square button size (typically 32x32 to 48x48 on mobile)
-      if (r.width < 22 || r.width > 88 || r.height < 22 || r.height > 88) continue;
+      // Icon square/circle button size (typically 28x28 to 56x56 on mobile)
+      if (r.width < 20 || r.width > 92 || r.height < 20 || r.height > 92) continue;
       // Ignore top navigation header (Share, Sidebar, etc.)
-      if (r.top < 52) continue;
+      if (r.top < 48) continue;
 
       var aria = (btn.getAttribute('aria-label') || '').toLowerCase();
       var title = (btn.getAttribute('title') || '').toLowerCase();
@@ -836,12 +1008,16 @@
         combined.indexOf('feedback') !== -1 ||
         combined.indexOf('thumb') !== -1 ||
         combined.indexOf('retry') !== -1 ||
-        combined.indexOf('edit') !== -1
+        combined.indexOf('edit') !== -1 ||
+        combined.indexOf('plus') !== -1 ||
+        combined.indexOf('toggle') !== -1 ||
+        combined.indexOf('extended thinking') !== -1 ||
+        combined.indexOf('search') !== -1
       ) {
         continue;
       }
 
-      // CRITICAL FIX: Allow sr-only "Send message" / "Send prompt" / "Send" / "Submit" / "↑" / empty icon-only!
+      // Allow sr-only "Send message" / "Send prompt" / "Send" / "Submit" / "↑" / empty icon-only!
       var isAllowedText =
         txt.length === 0 ||
         txt === '↑' ||
@@ -855,45 +1031,60 @@
 
       var hasSvg = html.indexOf('<svg') !== -1;
       var colorInfo = inspectAccentColorDeep(btn);
-      var isSquareIsh = Math.abs(r.width - r.height) <= 18;
+      var isSquareIsh = Math.abs(r.width - r.height) <= 20;
+      var inComposer = !!(composerRoot && composerRoot.contains(btn));
       var score = 0;
 
-      // 1. PRIMARY SIGNAL: Claude's signature ORANGE/TERRACOTTA square button with an SVG icon (wherever it is!)
+      // 1. PRIMARY SIGNAL: Claude's signature ORANGE/TERRACOTTA square button with an SVG icon!
       if (colorInfo.isOrange && hasSvg) {
-        score += 460;
+        score += 480;
       } else if (colorInfo.isOrange) {
-        score += 360;
+        score += 380;
       } else if (colorInfo.isAccent && hasSvg && isSquareIsh) {
-        score += 180;
+        score += 200;
       }
 
       // 2. Semantic Send labels (aria-label="Send message", data-testid="send-button", sr-only "Send message")
       if (aria === 'send message' || aria === 'send' || aria.indexOf('send message') !== -1 || txt === 'send message') {
-        score += 320;
+        score += 340;
       } else if (combined.indexOf('send') !== -1 || combined.indexOf('submit') !== -1) {
-        score += 220;
+        score += 240;
       }
       if (btn.getAttribute('type') === 'submit') {
-        score += 150;
+        score += 170;
       }
+
+      // 3. POSITIONAL DETECTOR: Icon button sitting immediately to the right of the Mic button on the same row!
+      if (
+        micRect &&
+        hasSvg &&
+        isSquareIsh &&
+        Math.abs(r.top - micRect.top) <= 26 &&
+        r.left >= micRect.right - 6 &&
+        r.left <= micRect.right + 96
+      ) {
+        score += 260;
+      }
+
+      // 4. Rightmost icon button inside composer toolbar row (below or beside the ProseMirror prompt box)
       if (hasSvg && isSquareIsh) {
         score += 55;
       }
-
-      // 3. Position bonuses (right side of composer bar, near prompt box)
-      if (r.right >= window.innerWidth - 64) {
-        score += 80;
-      } else if (r.right >= window.innerWidth * 0.6) {
+      if (inComposer && hasSvg && isSquareIsh && r.right >= window.innerWidth - 72) {
+        score += 150;
+      } else if (r.right >= window.innerWidth - 68) {
+        score += 85;
+      } else if (r.right >= window.innerWidth * 0.62) {
         score += 35;
       }
-      if (inputRect && r.top >= inputRect.top - 30 && r.top <= inputRect.bottom + 180) {
+      if (inputRect && r.top >= inputRect.top - 30 && r.top <= inputRect.bottom + 200) {
         score += 75;
       }
-      if (composerRoot && composerRoot.contains(btn)) {
-        score += 50;
+      if (inComposer) {
+        score += 55;
       }
       if (!isButtonDisabled(btn)) {
-        score += 25;
+        score += 30;
       }
 
       if (score > bestScore) {
@@ -932,7 +1123,6 @@
       for (var s = 0; s < spinners.length; s++) {
         var sp = spinners[s];
         if (inputEl && (sp === inputEl || inputEl.contains(sp))) continue;
-        // Ignore spinners inside unrelated buttons unless inside attachment strip
         var spRect = sp.getBoundingClientRect();
         if (spRect.width >= 8 && spRect.height >= 8) {
           isUploading = true;
@@ -965,6 +1155,17 @@
       ? ((inputEl.value !== undefined ? inputEl.value : (inputEl.innerText || inputEl.textContent || '')) || '').trim()
       : '';
     var sendDisabled = sendBtn ? isButtonDisabled(sendBtn) : true;
+    var hasStopButton = false;
+    try {
+      var stopCandidates = queryAllDeep('button, [role="button"]', composerRoot || document).filter(isClaudeCandidateDisplayed);
+      for (var st = 0; st < stopCandidates.length; st++) {
+        if (isClaudeStopButton(stopCandidates[st])) {
+          hasStopButton = true;
+          break;
+        }
+      }
+    } catch (e) {}
+
     // If Claude's Send button is actively ENABLED (not disabled), the attachment is ready even if a decorative spinner exists!
     if (sendBtn && !sendDisabled && promptVal.length > 0) {
       isUploading = false;
@@ -977,7 +1178,8 @@
       isUploading: isUploading,
       hasSendButton: !!sendBtn,
       sendEnabled: !!(sendBtn && !sendDisabled),
-      isStreaming: isClaudeStreaming(),
+      hasStopButton: hasStopButton,
+      isStreaming: isClaudeStreaming() || hasStopButton,
       pathname: (window.location && window.location.pathname) || ''
     });
   }
@@ -1073,9 +1275,13 @@
     var text = promptText || '';
     var ok = setNativeInputValue(box, text);
     var cur = ((box.value !== undefined ? box.value : (box.innerText || box.textContent || '')) || '').trim();
+    var composerRoot = findClaudeComposerRoot(box);
+    var sendBtn = findClaudeSendArrowButton(composerRoot);
     return JSON.stringify({
       ok: ok && cur.length >= Math.min(4, text.trim().length),
       textLength: cur.length,
+      hasSendButton: !!sendBtn,
+      sendEnabled: !!(sendBtn && !isButtonDisabled(sendBtn)),
       x: pt.x,
       y: pt.y,
       vw: pt.vw,
@@ -1086,6 +1292,49 @@
   function claudeTypePromptFromBuffer() {
     var text = payloadBufferConsume('claude_prompt');
     return claudeTypePrompt(text);
+  }
+
+  /**
+   * Gently wakes ProseMirror/TipTap's EditorState if text is visible in the DOM
+   * but Claude hasn't rendered/enabled the orange Send button yet.
+   */
+  function claudeWakeComposer() {
+    var box = findClaudePromptInput();
+    if (!box) return JSON.stringify({ ok: false });
+    try {
+      var pmView = findProseMirrorView(box);
+      if (pmView && pmView.state && typeof pmView.dispatch === 'function') {
+        var curText = (box.innerText || box.textContent || '').trim();
+        var docText = (pmView.state.doc && pmView.state.doc.textContent) ? pmView.state.doc.textContent.trim() : '';
+        if (curText.length > 0 && docText.length === 0) {
+          pmView.dispatch(pmView.state.tr.insertText(curText, 0, pmView.state.doc.content.size));
+        } else {
+          var endPos = pmView.state.doc.content.size;
+          pmView.dispatch(pmView.state.tr.insertText(' ', endPos, endPos));
+        }
+      } else {
+        box.focus({ preventScroll: true });
+        var sel = window.getSelection();
+        var r = document.createRange();
+        r.selectNodeContents(box);
+        r.collapse(false);
+        sel.removeAllRanges();
+        sel.addRange(r);
+        try { document.execCommand('insertText', false, ' '); } catch (e) {}
+        try {
+          box.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: ' ' }));
+        } catch (e) {
+          box.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+        }
+      }
+    } catch (e) {}
+    var composerRoot = findClaudeComposerRoot(box);
+    var sendBtn = findClaudeSendArrowButton(composerRoot);
+    return JSON.stringify({
+      ok: true,
+      hasSendButton: !!sendBtn,
+      sendEnabled: !!(sendBtn && !isButtonDisabled(sendBtn))
+    });
   }
 
   function claudeBlurKeyboard() {
@@ -1101,6 +1350,66 @@
     return JSON.stringify({ ok: true });
   }
 
+  /**
+   * Measures FRESH post-blur coordinates of Claude's orange Send button WITHOUT clicking it,
+   * so native Android MotionEvent taps hit the exact center even after the soft keyboard closes.
+   */
+  function claudeGetSendButtonCoords() {
+    var inputEl = findClaudePromptInput();
+    var composerRoot = findClaudeComposerRoot(inputEl);
+    var btn = findClaudeSendArrowButton(composerRoot);
+    if (!btn) {
+      return JSON.stringify({ ok: false, isStop: isClaudeStreaming(), reason: 'Send button not found' });
+    }
+    if (isClaudeStopButton(btn)) {
+      return JSON.stringify({ ok: false, isStop: true, reason: 'Stop button is visible (already streaming)' });
+    }
+    var r = btn.getBoundingClientRect();
+    if (r.top < 4 || r.bottom > window.innerHeight - 4) {
+      try {
+        btn.scrollIntoView({ behavior: 'instant', block: 'nearest', inline: 'nearest' });
+      } catch (e) {}
+    }
+    var colorInfo = inspectAccentColorDeep(btn);
+    var pt = getPointCoords(btn);
+    var disabled = isButtonDisabled(btn);
+    return JSON.stringify({
+      ok: !disabled,
+      disabled: disabled,
+      isStop: false,
+      isOrange: colorInfo.isOrange,
+      bg: colorInfo.bg,
+      x: pt.x,
+      y: pt.y,
+      vw: pt.vw,
+      vh: pt.vh,
+      aria: (btn.getAttribute('aria-label') || normText(btn) || '').slice(0, 40)
+    });
+  }
+
+  function claudeInspectSendDiagnostics() {
+    var inputEl = findClaudePromptInput();
+    var composerRoot = findClaudeComposerRoot(inputEl);
+    var sendBtn = findClaudeSendArrowButton(composerRoot);
+    var allBtns = queryAllDeep('button, [role="button"]', composerRoot || document).filter(isClaudeCandidateDisplayed);
+    var colorInfo = sendBtn ? inspectAccentColorDeep(sendBtn) : { isOrange: false, bg: '' };
+    var promptLen = inputEl
+      ? ((inputEl.value !== undefined ? inputEl.value : (inputEl.innerText || inputEl.textContent || '')) || '').trim().length
+      : 0;
+    var sendDisabled = sendBtn ? isButtonDisabled(sendBtn) : true;
+    var pt = sendBtn ? getPointCoords(sendBtn) : { x: 0, y: 0 };
+    var summary =
+      'promptLen=' + promptLen +
+      ' btns=' + allBtns.length +
+      ' sendFound=' + (!!sendBtn) +
+      ' disabled=' + sendDisabled +
+      ' orange=' + colorInfo.isOrange +
+      ' pos=(' + Math.round(pt.x) + ',' + Math.round(pt.y) + ')' +
+      ' stop=' + isClaudeStreaming() +
+      ' path=' + ((window.location && window.location.pathname) || '');
+    return JSON.stringify({ ok: true, summary: summary });
+  }
+
   function claudeClickSendButton() {
     var inputEl = findClaudePromptInput();
     var composerRoot = findClaudeComposerRoot(inputEl);
@@ -1108,10 +1417,16 @@
     if (!btn) {
       return JSON.stringify({ ok: false, disabled: false, reason: 'Claude orange Send arrow button not found' });
     }
+    if (isClaudeStopButton(btn)) {
+      return JSON.stringify({ ok: false, disabled: false, isStop: true, reason: 'Stop button already visible' });
+    }
     var colorInfo = inspectAccentColorDeep(btn);
-    try {
-      btn.scrollIntoView({ behavior: 'instant', block: 'nearest', inline: 'nearest' });
-    } catch (e) {}
+    var r = btn.getBoundingClientRect();
+    if (r.top < 4 || r.bottom > window.innerHeight - 4) {
+      try {
+        btn.scrollIntoView({ behavior: 'instant', block: 'nearest', inline: 'nearest' });
+      } catch (e) {}
+    }
     if (isButtonDisabled(btn)) {
       var ptDisabled = getPointCoords(btn);
       return JSON.stringify({
@@ -1126,25 +1441,64 @@
         reason: 'Claude Send button is still disabled (PDF may still be uploading)'
       });
     }
-    // Dismiss keyboard focus first so coordinates stay steady and ProseMirror flushes state
-    try {
-      if (inputEl && typeof inputEl.blur === 'function') inputEl.blur();
-    } catch (e) {}
 
-    var res = simulateSingleClick(btn);
-    // Also invoke React's own onClick handler if button didn't disable/disappear synchronously
-    if (document.body.contains(btn) && !isButtonDisabled(btn)) {
+    // Dispatch click WITHOUT calling scrollIntoView('center') or blurring mid-click so coordinates stay rock-solid!
+    var pt = getPointCoords(btn);
+    var opts = {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      view: window,
+      clientX: pt.x,
+      clientY: pt.y,
+      button: 0,
+      buttons: 1
+    };
+    var clicked = false;
+    try {
+      if (typeof PointerEvent !== 'undefined') {
+        btn.dispatchEvent(new PointerEvent('pointerdown', Object.assign({ pointerId: 1, pointerType: 'touch', isPrimary: true }, opts)));
+      }
+      btn.dispatchEvent(new MouseEvent('mousedown', opts));
+      if (typeof PointerEvent !== 'undefined') {
+        btn.dispatchEvent(new PointerEvent('pointerup', Object.assign({ pointerId: 1, pointerType: 'touch', isPrimary: true }, opts)));
+      }
+      btn.dispatchEvent(new MouseEvent('mouseup', opts));
+      if (typeof btn.click === 'function') {
+        btn.click();
+      } else {
+        btn.dispatchEvent(new MouseEvent('click', opts));
+      }
+      clicked = true;
+    } catch (e) {
+      try {
+        btn.dispatchEvent(new MouseEvent('click', opts));
+        clicked = true;
+      } catch (err) {}
+    }
+
+    // If button didn't disable/disappear synchronously, also invoke React's own onClick and/or <form>.requestSubmit
+    if (document.body.contains(btn) && !isButtonDisabled(btn) && !isClaudeStreaming()) {
       triggerReactOnClickIfPresent(btn);
     }
+    if (document.body.contains(btn) && !isButtonDisabled(btn) && !isClaudeStreaming()) {
+      try {
+        var form = btn.form || (btn.closest && btn.closest('form'));
+        if (form && typeof form.requestSubmit === 'function') {
+          form.requestSubmit(btn.getAttribute('type') === 'submit' ? btn : undefined);
+        }
+      } catch (e) {}
+    }
+
     return JSON.stringify({
-      ok: res.clicked,
+      ok: clicked,
       disabled: false,
       isOrange: colorInfo.isOrange,
       bg: colorInfo.bg,
-      x: res.x,
-      y: res.y,
-      vw: res.vw,
-      vh: res.vh,
+      x: pt.x,
+      y: pt.y,
+      vw: pt.vw,
+      vh: pt.vh,
       aria: (btn.getAttribute('aria-label') || normText(btn) || '').slice(0, 40)
     });
   }
@@ -4354,7 +4708,10 @@
     claudeClickUploadFileMenuItem: claudeClickUploadFileMenuItem,
     claudeTypePrompt: claudeTypePrompt,
     claudeTypePromptFromBuffer: claudeTypePromptFromBuffer,
+    claudeWakeComposer: claudeWakeComposer,
     claudeBlurKeyboard: claudeBlurKeyboard,
+    claudeGetSendButtonCoords: claudeGetSendButtonCoords,
+    claudeInspectSendDiagnostics: claudeInspectSendDiagnostics,
     claudeClickSendButton: claudeClickSendButton,
     claudeSubmitWithEnter: claudeSubmitWithEnter,
     // AI Studio

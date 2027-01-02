@@ -669,6 +669,7 @@ fun BrowserScreen(
             onRemoveArenaImage = { botManager.removeArenaPageImage(it) },
             onClearArenaImages = { botManager.clearArenaPageImages() },
             onRunFullBot = { forceRestart -> botManager.runFullBot(webViewManager, forceRestart) },
+            onSelectStartStage = { botManager.selectStartStage(it) },
             onCapturedScriptChange = { botManager.updateCapturedScript(it) },
             onStopBot = { botManager.stopBot() },
             onResetBot = { botManager.resetBot() },
