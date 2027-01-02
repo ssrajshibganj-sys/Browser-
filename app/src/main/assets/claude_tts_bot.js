@@ -1,5 +1,5 @@
 (function () {
-  var BOT_VERSION = 10;
+  var BOT_VERSION = 11;
   if (window.__FlowraTtsBot && window.__FlowraTtsBot.__version === BOT_VERSION) {
     return;
   }
@@ -192,59 +192,174 @@
     }
   }
 
+  var __colorCanvasCtx = null;
+  function resolveCssColorRgba(colorStr) {
+    if (!colorStr || colorStr === 'transparent' || colorStr === 'none') return null;
+    // Fast path for standard rgb()/rgba()
+    var m = colorStr.match(/^rgba?\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)(?:\s*,\s*(\d*(?:\.\d+)?))?\s*\)$/i);
+    if (m) {
+      var aVal = m[4] !== undefined ? Math.round(parseFloat(m[4]) * 255) : 255;
+      return { r: Math.round(parseFloat(m[1])), g: Math.round(parseFloat(m[2])), b: Math.round(parseFloat(m[3])), a: aVal };
+    }
+    // Universal path for modern CSS color spaces: oklch(), oklab(), hsl(), lab(), color(srgb ...), hex
+    try {
+      if (!__colorCanvasCtx) {
+        var c = document.createElement('canvas');
+        c.width = 1;
+        c.height = 1;
+        __colorCanvasCtx = c.getContext('2d', { willReadFrequently: true });
+      }
+      if (__colorCanvasCtx) {
+        __colorCanvasCtx.clearRect(0, 0, 1, 1);
+        __colorCanvasCtx.fillStyle = 'rgba(0,0,0,0)';
+        __colorCanvasCtx.fillStyle = colorStr;
+        __colorCanvasCtx.fillRect(0, 0, 1, 1);
+        var d = __colorCanvasCtx.getImageData(0, 0, 1, 1).data;
+        return { r: d[0], g: d[1], b: d[2], a: d[3] };
+      }
+    } catch (e) {}
+    return null;
+  }
+
   function parseRgb(colorStr) {
-    if (!colorStr) return null;
-    var m = colorStr.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
-    if (!m) return null;
-    return { r: parseInt(m[1], 10), g: parseInt(m[2], 10), b: parseInt(m[3], 10) };
+    return resolveCssColorRgba(colorStr);
   }
 
   function hasBlueAccentColor(colorStr) {
-    var rgb = parseRgb(colorStr);
-    if (!rgb) return false;
+    var rgb = resolveCssColorRgba(colorStr);
+    if (!rgb || rgb.a < 100) return false;
     return rgb.b >= 135 && rgb.b - rgb.r >= 25;
   }
 
   function isButtonDisabled(btn) {
     if (!btn) return true;
-    return (
+    if (
       !!btn.disabled ||
       btn.getAttribute('aria-disabled') === 'true' ||
       btn.classList.contains('disabled') ||
       btn.classList.contains('mat-mdc-button-disabled')
-    );
+    ) {
+      return true;
+    }
+    try {
+      var st = window.getComputedStyle(btn);
+      if (st.pointerEvents === 'none') return true;
+      var op = parseFloat(st.opacity || '1');
+      if (!isNaN(op) && op < 0.55) return true;
+    } catch (e) {}
+    return false;
+  }
+
+  function triggerReactOnClickIfPresent(el) {
+    if (!el) return false;
+    try {
+      var keys = Object.keys(el);
+      for (var i = 0; i < keys.length; i++) {
+        if (keys[i].indexOf('__reactProps$') === 0) {
+          var props = el[keys[i]];
+          if (props && typeof props.onClick === 'function') {
+            props.onClick({
+              type: 'click',
+              target: el,
+              currentTarget: el,
+              bubbles: true,
+              cancelable: true,
+              defaultPrevented: false,
+              preventDefault: function () {},
+              stopPropagation: function () {},
+              persist: function () {},
+              isDefaultPrevented: function () { return false; },
+              isPropagationStopped: function () { return false; },
+              nativeEvent: new MouseEvent('click', { bubbles: true, cancelable: true })
+            });
+            return true;
+          }
+        }
+      }
+    } catch (e) {}
+    return false;
+  }
+
+  // Generic chunked large-payload transfer buffer so 80KB-500KB prompts/SRTs/images NEVER stall evaluateJavascript
+  window.__flowraPayloadBuffers = window.__flowraPayloadBuffers || {};
+  function payloadBufferReset(key) {
+    window.__flowraPayloadBuffers[key || 'default'] = [];
+    return JSON.stringify({ ok: true });
+  }
+  function payloadBufferAppend(key, chunk) {
+    var k = key || 'default';
+    if (!window.__flowraPayloadBuffers[k]) {
+      window.__flowraPayloadBuffers[k] = [];
+    }
+    window.__flowraPayloadBuffers[k].push(chunk || '');
+    return JSON.stringify({ ok: true, chunks: window.__flowraPayloadBuffers[k].length });
+  }
+  function payloadBufferConsume(key) {
+    var k = key || 'default';
+    var arr = window.__flowraPayloadBuffers[k];
+    delete window.__flowraPayloadBuffers[k];
+    return Array.isArray(arr) ? arr.join('') : '';
   }
 
   function setNativeInputValue(inputEl, text) {
     if (!inputEl) return false;
+    var str = text == null ? '' : String(text);
     try {
-      inputEl.focus();
-    } catch (e) {}
+      inputEl.focus({ preventScroll: true });
+    } catch (e) {
+      try { inputEl.focus(); } catch (err) {}
+    }
 
     var tag = (inputEl.tagName || '').toLowerCase();
     if (tag === 'textarea' || tag === 'input') {
-      try {
-        inputEl.select && inputEl.select();
-      } catch (e) {}
-
+      // CRITICAL for React controlled <textarea>/<input>: reset internal _valueTracker so React
+      // recognizes the value changed and does NOT revert the field back to empty!
+      var prevVal = inputEl.value;
       var proto = tag === 'textarea' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
       var desc = Object.getOwnPropertyDescriptor(proto, 'value');
       if (desc && desc.set) {
-        desc.set.call(inputEl, text);
+        desc.set.call(inputEl, str);
       } else {
-        inputEl.value = text;
+        inputEl.value = str;
       }
 
       try {
-        inputEl.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, composed: true, inputType: 'insertFromPaste', data: text }));
+        var tracker = inputEl._valueTracker;
+        if (tracker && typeof tracker.setValue === 'function') {
+          tracker.setValue(prevVal === str ? ('__flowra_prev_' + Date.now()) : (prevVal || ''));
+        }
       } catch (e) {}
+
+      // Dispatch lightweight events (NEVER stuff 90,000 chars into InputEvent.data which freezes Chromium!)
       try {
-        inputEl.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertFromPaste', data: text }));
+        var smallData = str.length <= 2048 ? str : null;
+        inputEl.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertFromPaste', data: smallData }));
       } catch (e) {
         inputEl.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
       }
       inputEl.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
-      inputEl.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, composed: true, key: ' ' }));
+
+      // Also fire React's synthetic onChange directly if present and value was somehow not synced
+      try {
+        var rKeys = Object.keys(inputEl);
+        for (var rk = 0; rk < rKeys.length; rk++) {
+          if (rKeys[rk].indexOf('__reactProps$') === 0) {
+            var rProps = inputEl[rKeys[rk]];
+            if (rProps && typeof rProps.onChange === 'function') {
+              rProps.onChange({
+                type: 'change',
+                target: inputEl,
+                currentTarget: inputEl,
+                bubbles: true,
+                preventDefault: function () {},
+                stopPropagation: function () {},
+                persist: function () {}
+              });
+            }
+            break;
+          }
+        }
+      } catch (e) {}
       return true;
     }
 
@@ -261,42 +376,66 @@
         selection.removeAllRanges();
         selection.addRange(range);
 
-        var inserted = false;
-        try {
-          document.execCommand('selectAll', false, null);
-          inserted = document.execCommand('insertText', false, text);
-        } catch (e) {}
-
-        if (!inserted || normText(inputEl).length < Math.min(8, text.length)) {
+        // For large texts on ProseMirror/TipTap, synthetic ClipboardEvent('paste') is fastest & preserves exact structure
+        var pastedViaClipboard = false;
+        if (str.length >= 256 && typeof DataTransfer !== 'undefined' && typeof ClipboardEvent !== 'undefined') {
           try {
-            if (typeof DataTransfer !== 'undefined' && typeof ClipboardEvent !== 'undefined') {
-              var dt = new DataTransfer();
-              dt.setData('text/plain', text);
-              var pasteEv = new ClipboardEvent('paste', {
-                bubbles: true,
-                cancelable: true,
-                composed: true,
-                clipboardData: dt
-              });
-              inputEl.dispatchEvent(pasteEv);
+            document.execCommand('delete', false, null);
+          } catch (e) {}
+          try {
+            var dtLarge = new DataTransfer();
+            dtLarge.setData('text/plain', str);
+            var pasteEvLarge = new ClipboardEvent('paste', {
+              bubbles: true,
+              cancelable: true,
+              composed: true,
+              clipboardData: dtLarge
+            });
+            inputEl.dispatchEvent(pasteEvLarge);
+            if (normText(inputEl).length >= Math.min(24, str.trim().length)) {
+              pastedViaClipboard = true;
             }
           } catch (e) {}
         }
 
-        if (normText(inputEl).length < Math.min(8, text.length)) {
-          inputEl.textContent = text;
+        if (!pastedViaClipboard) {
+          var inserted = false;
+          try {
+            document.execCommand('selectAll', false, null);
+            inserted = document.execCommand('insertText', false, str);
+          } catch (e) {}
+
+          if (!inserted || normText(inputEl).length < Math.min(8, str.trim().length)) {
+            try {
+              if (typeof DataTransfer !== 'undefined' && typeof ClipboardEvent !== 'undefined') {
+                var dt = new DataTransfer();
+                dt.setData('text/plain', str);
+                var pasteEv = new ClipboardEvent('paste', {
+                  bubbles: true,
+                  cancelable: true,
+                  composed: true,
+                  clipboardData: dt
+                });
+                inputEl.dispatchEvent(pasteEv);
+              }
+            } catch (e) {}
+          }
+
+          if (normText(inputEl).length < Math.min(8, str.trim().length)) {
+            inputEl.textContent = str;
+          }
         }
 
         try {
-          inputEl.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertFromPaste', data: text }));
+          var smallCeData = str.length <= 2048 ? str : null;
+          inputEl.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertFromPaste', data: smallCeData }));
         } catch (e) {
           inputEl.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
         }
         inputEl.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
-        inputEl.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, composed: true, key: ' ' }));
         return true;
       } catch (e) {
-        inputEl.textContent = text;
+        inputEl.textContent = str;
         inputEl.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
         return true;
       }
@@ -601,129 +740,169 @@
     return best;
   }
 
+  function isOrangeTerracottaColor(bgStr) {
+    var rgb = resolveCssColorRgba(bgStr);
+    if (!rgb || rgb.a < 140) return false;
+    // Claude's signature orange/terracotta Send button (#c6613f, #d97757, #b85d3b, #ae5630, #cc785c, oklch equivalent)
+    return rgb.r >= 130 && rgb.g >= 40 && rgb.g <= 185 && rgb.b <= 135 && (rgb.r - rgb.b) >= 35;
+  }
+
   function isTerracottaOrAccentColor(bgStr) {
-    var rgb = parseRgb(bgStr);
-    if (!rgb) return false;
-    // Ignore fully transparent or dark gray neutral surfaces
-    if (bgStr.indexOf('rgba(') === 0 && /,\s*0(?:\.0+)?\s*\)$/.test(bgStr)) return false;
-    // Terracotta / orange-brown Claude send button (e.g. rgb(184,93,59), rgb(217,119,87), rgb(204,120,92))
-    if (rgb.r >= 135 && rgb.r - rgb.b >= 35) return true;
+    if (isOrangeTerracottaColor(bgStr)) return true;
+    var rgb = resolveCssColorRgba(bgStr);
+    if (!rgb || rgb.a < 160) return false;
     // High-contrast light/white button on dark theme
-    if (rgb.r >= 190 && rgb.g >= 190 && rgb.b >= 190) return true;
+    if (rgb.r >= 200 && rgb.g >= 200 && rgb.b >= 200) return true;
     return false;
   }
 
-  function hasAccentBackgroundDeep(el) {
-    if (!el) return false;
+  function inspectAccentColorDeep(el) {
+    var result = { isOrange: false, isAccent: false, bg: '' };
+    if (!el) return result;
+    var nodesToCheck = [el];
     try {
-      if (isTerracottaOrAccentColor(window.getComputedStyle(el).backgroundColor || '')) return true;
-      var child = el.firstElementChild;
-      if (child && isTerracottaOrAccentColor(window.getComputedStyle(child).backgroundColor || '')) return true;
+      if (el.firstElementChild) nodesToCheck.push(el.firstElementChild);
+      var inner = el.querySelectorAll ? el.querySelectorAll('div, span') : [];
+      for (var k = 0; k < Math.min(inner.length, 6); k++) {
+        nodesToCheck.push(inner[k]);
+      }
     } catch (e) {}
-    return false;
+    for (var i = 0; i < nodesToCheck.length; i++) {
+      try {
+        var bg = window.getComputedStyle(nodesToCheck[i]).backgroundColor || '';
+        if (isOrangeTerracottaColor(bg)) {
+          return { isOrange: true, isAccent: true, bg: bg };
+        }
+        if (!result.isAccent && isTerracottaOrAccentColor(bg)) {
+          result.isAccent = true;
+          result.bg = bg;
+        }
+      } catch (e) {}
+    }
+    return result;
   }
 
+  /**
+   * Finds Claude's orange upward-arrow (↑) Send button ANYWHERE on screen (whether keyboard is open
+   * or closed, whether composer is tall or short, whether aria/sr-only text says "Send message").
+   */
   function findClaudeSendArrowButton(composerRoot) {
     var inputEl = findClaudePromptInput();
     var inputRect = inputEl ? inputEl.getBoundingClientRect() : null;
-    var scope = composerRoot || findClaudeComposerRoot(inputEl);
-    var scopedButtons = queryAllDeep('button, [role="button"]', scope).filter(isInViewport);
-    var allButtons = queryAllDeep('button, [role="button"]').filter(isInViewport);
-    var buttons = scopedButtons.length > 0 ? scopedButtons : allButtons;
+    // Search ALL visible buttons across the entire document so we find the orange ↑ button wherever it sits!
+    var allButtons = queryAllDeep('button, [role="button"]').filter(isVisible);
 
-    function scoreCandidates(list) {
-      var best = null;
-      var bestScore = 0;
-      for (var i = 0; i < list.length; i++) {
-        var btn = list[i];
-        var r = btn.getBoundingClientRect();
-        if (r.width < 20 || r.width > 92 || r.height < 20 || r.height > 92) continue;
-        if (r.right < window.innerWidth * 0.55) continue;
-        if (r.top < window.innerHeight * 0.14) continue;
+    var best = null;
+    var bestScore = 0;
 
-        var aria = (btn.getAttribute('aria-label') || '').toLowerCase();
-        var title = (btn.getAttribute('title') || '').toLowerCase();
-        var testId = (btn.getAttribute('data-testid') || '').toLowerCase();
-        var txt = normText(btn).toLowerCase();
-        var html = (btn.innerHTML || '').toLowerCase();
-        var combined = aria + ' ' + title + ' ' + testId;
+    for (var i = 0; i < allButtons.length; i++) {
+      var btn = allButtons[i];
+      var r = btn.getBoundingClientRect();
+      // Icon square button size (typically 32x32 to 48x48 on mobile)
+      if (r.width < 22 || r.width > 88 || r.height < 22 || r.height > 88) continue;
+      // Ignore top navigation header (Share, Sidebar, etc.)
+      if (r.top < 52) continue;
 
-        if (
-          combined.indexOf('stop') !== -1 ||
-          combined.indexOf('attach') !== -1 ||
-          combined.indexOf('upload') !== -1 ||
-          combined.indexOf('microphone') !== -1 ||
-          combined.indexOf('dictat') !== -1 ||
-          combined.indexOf('record') !== -1 ||
-          combined.indexOf('speech') !== -1 ||
-          combined.indexOf('audio') !== -1 ||
-          combined.indexOf('voice') !== -1 ||
-          combined.indexOf('mic') !== -1 ||
-          combined.indexOf('model') !== -1 ||
-          combined.indexOf('style') !== -1 ||
-          combined.indexOf('tool') !== -1 ||
-          combined.indexOf('menu') !== -1 ||
-          combined.indexOf('remove') !== -1 ||
-          combined.indexOf('close') !== -1 ||
-          combined.indexOf('share') !== -1 ||
-          combined.indexOf('copy') !== -1 ||
-          combined.indexOf('sidebar') !== -1 ||
-          combined.indexOf('scroll') !== -1
-        ) {
-          continue;
-        }
-        if (txt.length > 0 && txt !== 'send' && txt !== '↑' && txt !== 'submit') {
-          continue;
-        }
+      var aria = (btn.getAttribute('aria-label') || '').toLowerCase();
+      var title = (btn.getAttribute('title') || '').toLowerCase();
+      var testId = (btn.getAttribute('data-testid') || '').toLowerCase();
+      var txt = normText(btn).toLowerCase();
+      var html = (btn.innerHTML || '').toLowerCase();
+      var combined = aria + ' ' + title + ' ' + testId + ' ' + txt;
 
-        var score = 0;
-        if (aria === 'send message' || aria === 'send' || aria.indexOf('send message') !== -1 || aria.indexOf('submit') !== -1) {
-          score += 260;
-        } else if (combined.indexOf('send') !== -1 || combined.indexOf('submit') !== -1) {
-          score += 200;
-        }
-        if (btn.getAttribute('type') === 'submit') {
-          score += 150;
-        }
-        // Terracotta/orange rounded-square ↑ button on mobile Claude (matches button or inner wrapper)
-        if (hasAccentBackgroundDeep(btn)) {
-          score += 140;
-        }
-        if (html.indexOf('<svg') !== -1 && txt.length === 0) {
-          score += 55;
-        }
-        // Rightmost button inside composer bar (sitting immediately to the right of mic icon)
-        if (r.right >= window.innerWidth - 56) {
-          score += 85;
-        } else if (r.right >= window.innerWidth - 96) {
-          score += 40;
-        }
-        if (inputRect) {
-          var inComposerVerticalBand =
-            (r.top >= inputRect.top - 24 && r.top <= inputRect.bottom + 140) ||
-            (r.top >= window.innerHeight * 0.45 && r.bottom <= window.innerHeight + 8);
-          if (inComposerVerticalBand) {
-            score += 60;
-          }
-        } else if (r.top >= window.innerHeight * 0.45) {
-          score += 45;
-        }
-        if (!isButtonDisabled(btn)) {
-          score += 20;
-        }
-        if (score > bestScore) {
-          bestScore = score;
-          best = btn;
-        }
+      // Hard exclusions: never match Stop, Mic, Voice, Attach, Close, Share, Copy, Model, Scroll-down
+      if (
+        combined.indexOf('stop') !== -1 ||
+        combined.indexOf('attach') !== -1 ||
+        combined.indexOf('upload') !== -1 ||
+        combined.indexOf('microphone') !== -1 ||
+        combined.indexOf('dictat') !== -1 ||
+        combined.indexOf('record') !== -1 ||
+        combined.indexOf('speech') !== -1 ||
+        combined.indexOf('audio') !== -1 ||
+        combined.indexOf('voice') !== -1 ||
+        combined.indexOf('mic') !== -1 ||
+        combined.indexOf('model') !== -1 ||
+        combined.indexOf('style') !== -1 ||
+        combined.indexOf('tool') !== -1 ||
+        combined.indexOf('menu') !== -1 ||
+        combined.indexOf('remove') !== -1 ||
+        combined.indexOf('close') !== -1 ||
+        combined.indexOf('delete') !== -1 ||
+        combined.indexOf('share') !== -1 ||
+        combined.indexOf('copy') !== -1 ||
+        combined.indexOf('sidebar') !== -1 ||
+        combined.indexOf('scroll') !== -1 ||
+        combined.indexOf('feedback') !== -1 ||
+        combined.indexOf('thumb') !== -1 ||
+        combined.indexOf('retry') !== -1 ||
+        combined.indexOf('edit') !== -1
+      ) {
+        continue;
       }
-      return bestScore >= 115 ? best : null;
+
+      // CRITICAL FIX: Allow sr-only "Send message" / "Send prompt" / "Send" / "Submit" / "↑" / empty icon-only!
+      var isAllowedText =
+        txt.length === 0 ||
+        txt === '↑' ||
+        txt === 'send' ||
+        txt === 'submit' ||
+        txt.indexOf('send') !== -1 ||
+        txt.indexOf('submit') !== -1;
+      if (!isAllowedText) {
+        continue;
+      }
+
+      var hasSvg = html.indexOf('<svg') !== -1;
+      var colorInfo = inspectAccentColorDeep(btn);
+      var isSquareIsh = Math.abs(r.width - r.height) <= 18;
+      var score = 0;
+
+      // 1. PRIMARY SIGNAL: Claude's signature ORANGE/TERRACOTTA square button with an SVG icon (wherever it is!)
+      if (colorInfo.isOrange && hasSvg) {
+        score += 460;
+      } else if (colorInfo.isOrange) {
+        score += 360;
+      } else if (colorInfo.isAccent && hasSvg && isSquareIsh) {
+        score += 180;
+      }
+
+      // 2. Semantic Send labels (aria-label="Send message", data-testid="send-button", sr-only "Send message")
+      if (aria === 'send message' || aria === 'send' || aria.indexOf('send message') !== -1 || txt === 'send message') {
+        score += 320;
+      } else if (combined.indexOf('send') !== -1 || combined.indexOf('submit') !== -1) {
+        score += 220;
+      }
+      if (btn.getAttribute('type') === 'submit') {
+        score += 150;
+      }
+      if (hasSvg && isSquareIsh) {
+        score += 55;
+      }
+
+      // 3. Position bonuses (right side of composer bar, near prompt box)
+      if (r.right >= window.innerWidth - 64) {
+        score += 80;
+      } else if (r.right >= window.innerWidth * 0.6) {
+        score += 35;
+      }
+      if (inputRect && r.top >= inputRect.top - 30 && r.top <= inputRect.bottom + 180) {
+        score += 75;
+      }
+      if (composerRoot && composerRoot.contains(btn)) {
+        score += 50;
+      }
+      if (!isButtonDisabled(btn)) {
+        score += 25;
+      }
+
+      if (score > bestScore) {
+        bestScore = score;
+        best = btn;
+      }
     }
 
-    var found = scoreCandidates(buttons);
-    if (!found && buttons !== allButtons) {
-      found = scoreCandidates(allButtons);
-    }
-    return found;
+    return bestScore >= 160 ? best : null;
   }
 
   function claudeInspectComposer(expectedPdfName) {
@@ -904,18 +1083,42 @@
     });
   }
 
+  function claudeTypePromptFromBuffer() {
+    var text = payloadBufferConsume('claude_prompt');
+    return claudeTypePrompt(text);
+  }
+
+  function claudeBlurKeyboard() {
+    try {
+      if (document.activeElement && typeof document.activeElement.blur === 'function') {
+        document.activeElement.blur();
+      }
+      var box = findClaudePromptInput();
+      if (box && typeof box.blur === 'function') {
+        box.blur();
+      }
+    } catch (e) {}
+    return JSON.stringify({ ok: true });
+  }
+
   function claudeClickSendButton() {
     var inputEl = findClaudePromptInput();
     var composerRoot = findClaudeComposerRoot(inputEl);
     var btn = findClaudeSendArrowButton(composerRoot);
     if (!btn) {
-      return JSON.stringify({ ok: false, disabled: false, reason: 'Claude Send arrow button not found' });
+      return JSON.stringify({ ok: false, disabled: false, reason: 'Claude orange Send arrow button not found' });
     }
+    var colorInfo = inspectAccentColorDeep(btn);
+    try {
+      btn.scrollIntoView({ behavior: 'instant', block: 'nearest', inline: 'nearest' });
+    } catch (e) {}
     if (isButtonDisabled(btn)) {
       var ptDisabled = getPointCoords(btn);
       return JSON.stringify({
         ok: false,
         disabled: true,
+        isOrange: colorInfo.isOrange,
+        bg: colorInfo.bg,
         x: ptDisabled.x,
         y: ptDisabled.y,
         vw: ptDisabled.vw,
@@ -923,36 +1126,32 @@
         reason: 'Claude Send button is still disabled (PDF may still be uploading)'
       });
     }
+    // Dismiss keyboard focus first so coordinates stay steady and ProseMirror flushes state
+    try {
+      if (inputEl && typeof inputEl.blur === 'function') inputEl.blur();
+    } catch (e) {}
+
     var res = simulateSingleClick(btn);
+    // Also invoke React's own onClick handler if button didn't disable/disappear synchronously
+    if (document.body.contains(btn) && !isButtonDisabled(btn)) {
+      triggerReactOnClickIfPresent(btn);
+    }
     return JSON.stringify({
       ok: res.clicked,
       disabled: false,
+      isOrange: colorInfo.isOrange,
+      bg: colorInfo.bg,
       x: res.x,
       y: res.y,
       vw: res.vw,
       vh: res.vh,
-      aria: (btn.getAttribute('aria-label') || '').slice(0, 40)
+      aria: (btn.getAttribute('aria-label') || normText(btn) || '').slice(0, 40)
     });
   }
 
   function claudeSubmitWithEnter() {
-    var box = findClaudePromptInput();
-    if (!box) return JSON.stringify({ ok: false, reason: 'Claude input not found' });
-    try {
-      box.focus();
-      var evInit = { bubbles: true, cancelable: true, composed: true, key: 'Enter', code: 'Enter', keyCode: 13, which: 13 };
-      box.dispatchEvent(new KeyboardEvent('keydown', evInit));
-      box.dispatchEvent(new KeyboardEvent('keypress', evInit));
-      box.dispatchEvent(new KeyboardEvent('keyup', evInit));
-      var form = box.closest && box.closest('form');
-      if (form && typeof form.requestSubmit === 'function') {
-        try { form.requestSubmit(); } catch (e) {}
-      }
-      var pt = getPointCoords(box, 0.5, 0.5);
-      return JSON.stringify({ ok: true, x: pt.x, y: pt.y, vw: pt.vw, vh: pt.vh });
-    } catch (e) {
-      return JSON.stringify({ ok: false, reason: String(e) });
-    }
+    // Deprecated: kept as safe no-op export for compatibility — NEVER spam Enter/Backspace into Claude!
+    return claudeClickSendButton();
   }
 
   // ===========================================================================
@@ -1916,15 +2115,41 @@
       var rect = btn.getBoundingClientRect();
       var txt = normText(btn).toLowerCase();
       var aria = (btn.getAttribute('aria-label') || '').toLowerCase();
+      var html = (btn.innerHTML || '').toLowerCase();
       if (txt.indexOf('run settings') !== -1 || aria.indexOf('run settings') !== -1) continue;
 
-      var isStop = txt === 'stop' || txt.indexOf('stop ') === 0 || aria === 'stop' || aria.indexOf('stop generating') !== -1;
-      var isRun = txt === 'run' || txt.indexOf('run ') === 0 || aria === 'run' || aria.indexOf('run prompt') !== -1 || aria.indexOf('run') === 0;
+      var hasSpinner =
+        html.indexOf('mat-mdc-progress-spinner') !== -1 ||
+        html.indexOf('progressbar') !== -1 ||
+        html.indexOf('animate-spin') !== -1 ||
+        html.indexOf('spinner') !== -1;
+
+      var isStop =
+        txt === 'stop' ||
+        txt.indexOf('stop ') === 0 ||
+        txt === 'cancel' ||
+        txt === 'running' ||
+        txt.indexOf('running') === 0 ||
+        aria === 'stop' ||
+        aria.indexOf('stop') === 0 ||
+        aria.indexOf('stop generating') !== -1 ||
+        aria.indexOf('cancel') !== -1 ||
+        (rect.top > window.innerHeight * 0.72 && rect.right > window.innerWidth * 0.65 && (hasSpinner || html.indexOf('stop_circle') !== -1));
+
+      var isRun =
+        !isStop && (
+          txt === 'run' ||
+          txt.indexOf('run ') === 0 ||
+          aria === 'run' ||
+          aria.indexOf('run prompt') !== -1 ||
+          aria.indexOf('run') === 0
+        );
       if (!isRun && !isStop) continue;
 
       var score = 50;
       if (rect.top > window.innerHeight * 0.65) score += 70;
       if (rect.right > window.innerWidth * 0.55) score += 50;
+      if (isStop) score += 20;
       if (score > bestScore) {
         bestScore = score;
         best = { btn: btn, isStop: isStop, txt: txt };
@@ -1980,6 +2205,68 @@
     });
   }
 
+  function parseMmSsToSeconds(txt) {
+    if (!txt) return 0;
+    var m = String(txt).trim().match(/^(\d{1,2}):(\d{2})$/);
+    if (!m) return 0;
+    return parseInt(m[1], 10) * 60 + parseInt(m[2], 10);
+  }
+
+  function getBottomPlayerDurationInfo() {
+    var timeNodes = queryAllDeep('span, div, p').filter(isInViewport);
+    var times = [];
+    for (var t = 0; t < timeNodes.length; t++) {
+      var tr = timeNodes[t].getBoundingClientRect();
+      if (tr.top < window.innerHeight * 0.65) continue;
+      var txt = normText(timeNodes[t]);
+      if (/^\d{1,2}:\d{2}$/.test(txt)) {
+        times.push({ txt: txt, secs: parseMmSsToSeconds(txt), left: tr.left });
+      }
+    }
+    // Sort left-to-right: leftmost is current playback time (0:00), rightmost is total generated audio duration!
+    times.sort(function (a, b) { return a.left - b.left; });
+    if (times.length === 0) {
+      return { totalText: '0:00', totalSeconds: 0, maxSeconds: 0 };
+    }
+    var rightmost = times[times.length - 1];
+    var maxSec = 0;
+    for (var k = 0; k < times.length; k++) {
+      if (times[k].secs > maxSec) maxSec = times[k].secs;
+    }
+    return {
+      totalText: rightmost.txt,
+      totalSeconds: rightmost.secs,
+      maxSeconds: maxSec
+    };
+  }
+
+  // Snapshot existing <audio> srcs & blob store keys right BEFORE tapping Run so we NEVER
+  // mistake a previous run's audio file for the new TTS generation!
+  function aiStudioResetBeforeRun() {
+    var oldAudioSrcs = {};
+    var audioEls = queryAllDeep('audio');
+    for (var i = 0; i < audioEls.length; i++) {
+      var s = audioEls[i].currentSrc || audioEls[i].src || '';
+      if (s) oldAudioSrcs[s] = true;
+    }
+    var oldBlobKeys = {};
+    if (window.__flowraBlobStore) {
+      var keys = Object.keys(window.__flowraBlobStore);
+      for (var k = 0; k < keys.length; k++) {
+        oldBlobKeys[keys[k]] = true;
+      }
+    }
+    var dur = getBottomPlayerDurationInfo();
+    window.__flowraAiStudioRunBaseline = {
+      startedAt: Date.now(),
+      oldAudioSrcs: oldAudioSrcs,
+      oldBlobKeys: oldBlobKeys,
+      baselineDurationText: dur.totalText,
+      baselineDurationSec: dur.totalSeconds
+    };
+    return JSON.stringify({ ok: true, baselineDuration: dur.totalText });
+  }
+
   function aiStudioClickRunButton() {
     var runInfo = findRunButtonInfo();
     if (!runInfo) {
@@ -2014,7 +2301,7 @@
   }
 
   // ---------------------------------------------------------------------------
-  // NEW STEP 11 & 12: Auto-pause playing audio + detect audio ready + click Download
+  // NEW STEP 11 & 12: Auto-pause playing audio + wait for FULL TTS generation + click Download (↓)
   // ---------------------------------------------------------------------------
   function findBottomAudioButtons() {
     var buttons = queryAllDeep('button, [role="button"], a').filter(isInViewport);
@@ -2026,8 +2313,9 @@
     for (var i = 0; i < buttons.length; i++) {
       var btn = buttons[i];
       var rect = btn.getBoundingClientRect();
-      if (rect.top < window.innerHeight * 0.52) continue;
-      if (rect.left > window.innerWidth * 0.85) continue;
+      // Bottom audio transport bar sits in the lowest 26% of the viewport
+      if (rect.top < window.innerHeight * 0.68) continue;
+      if (rect.left > window.innerWidth * 0.72) continue;
 
       var aria = (btn.getAttribute('aria-label') || '').toLowerCase();
       var title = (btn.getAttribute('title') || btn.getAttribute('mattooltip') || '').toLowerCase();
@@ -2041,17 +2329,17 @@
       }
 
       var dlScore = 0;
-      if (aria.indexOf('download') !== -1 || title.indexOf('download') !== -1) dlScore += 160;
-      if (txt === 'download' || txt === 'file_download' || txt === 'save_alt' || html.indexOf('download') !== -1) dlScore += 130;
-      if (btn.hasAttribute('download')) dlScore += 150;
-      if (rect.top >= window.innerHeight * 0.68) dlScore += 30;
+      if (aria.indexOf('download') !== -1 || title.indexOf('download') !== -1) dlScore += 200;
+      if (txt === 'download' || txt === 'file_download' || txt === 'save_alt' || html.indexOf('download') !== -1) dlScore += 150;
+      if (btn.hasAttribute('download')) dlScore += 160;
+      if (rect.top >= window.innerHeight * 0.78 && rect.left < window.innerWidth * 0.40) dlScore += 45;
       if (dlScore > bestDlScore) {
         bestDlScore = dlScore;
         downloadBtn = btn;
       }
     }
 
-    // Positional fallback for Download button: right next to Play/Pause button on bottom-left!
+    // Positional fallback matching AI Studio's bottom bar: [Play/Pause] [Download ↓] [ThumbsUp] [ThumbsDown]
     if (!downloadBtn && (playBtn || pauseBtn)) {
       var anchor = (playBtn || pauseBtn).getBoundingClientRect();
       var nearest = null;
@@ -2060,7 +2348,7 @@
         var b = buttons[j];
         if (b === playBtn || b === pauseBtn) continue;
         var r = b.getBoundingClientRect();
-        if (Math.abs(r.top - anchor.top) < 30 && r.left > anchor.right - 4 && r.left - anchor.right < 95) {
+        if (Math.abs(r.top - anchor.top) < 30 && r.left >= anchor.right - 6 && r.left - anchor.right < 88) {
           var dx = r.left - anchor.right;
           if (dx < nearestDx) {
             nearestDx = dx;
@@ -2075,8 +2363,11 @@
   }
 
   function aiStudioInspectAudioAndPause() {
+    var baseline = window.__flowraAiStudioRunBaseline || { oldAudioSrcs: {}, oldBlobKeys: {}, baselineDurationSec: 0 };
     var didPause = false;
-    var hasAudioReady = false;
+    var hasFreshAudio = false;
+    var audioDurationSec = 0;
+
     var audioElements = queryAllDeep('audio');
     for (var i = 0; i < audioElements.length; i++) {
       var a = audioElements[i];
@@ -2092,8 +2383,12 @@
         var srcNode = a.querySelector('source');
         if (srcNode) src = srcNode.src || srcNode.getAttribute('src') || '';
       }
-      if ((a.readyState >= 1 && isFinite(a.duration) && a.duration > 0.25) || (src && src.length > 10)) {
-        hasAudioReady = true;
+      var isNewSrc = !!(src && src.length > 10 && !baseline.oldAudioSrcs[src]);
+      if (a.readyState >= 1 && isFinite(a.duration) && a.duration > 0.25) {
+        audioDurationSec = Math.max(audioDurationSec, Math.round(a.duration));
+      }
+      if (isNewSrc && a.readyState >= 1 && isFinite(a.duration) && a.duration > 0.25) {
+        hasFreshAudio = true;
       }
     }
 
@@ -2103,31 +2398,38 @@
       didPause = true;
     }
 
-    // Check bottom player duration labels (non "0:00")
-    var hasNonZeroDuration = false;
-    var timeNodes = queryAllDeep('span, div, p').filter(isInViewport);
-    for (var t = 0; t < timeNodes.length; t++) {
-      var tr = timeNodes[t].getBoundingClientRect();
-      if (tr.top < window.innerHeight * 0.58) continue;
-      var txt = normText(timeNodes[t]);
-      if (/^\d{1,2}:\d{2}$/.test(txt) && txt !== '0:00' && txt !== '00:00') {
-        hasNonZeroDuration = true;
-        break;
+    var durInfo = getBottomPlayerDurationInfo();
+    var effectiveDurSec = Math.max(durInfo.totalSeconds, durInfo.maxSeconds, audioDurationSec);
+    var hasNonZeroDuration = effectiveDurSec > 0;
+
+    // Detect if AI Studio is STILL generating (Stop button visible OR bottom spinner/progressbar active)
+    var runInfo = findRunButtonInfo();
+    var isGenerating = !!(runInfo && runInfo.isStop);
+    if (!isGenerating) {
+      var spinners = queryAllDeep('[role="progressbar"], mat-spinner, mat-progress-bar, .mat-mdc-progress-spinner').filter(isInViewport);
+      for (var s = 0; s < spinners.length; s++) {
+        var sr = spinners[s].getBoundingClientRect();
+        if (sr.top > window.innerHeight * 0.55 && sr.width >= 10 && sr.height >= 4) {
+          isGenerating = true;
+          break;
+        }
       }
     }
 
-    var runInfo = findRunButtonInfo();
-    var isGenerating = !!(runInfo && runInfo.isStop);
     var dlBtn = bar.downloadBtn;
     var dlEnabled = !!(dlBtn && !isButtonDisabled(dlBtn));
-    var dlReady = !isGenerating && (dlEnabled || hasAudioReady) && (hasNonZeroDuration || hasAudioReady);
+
+    // CRITICAL FIX: NEVER report downloadReady while generating OR while Download button is disabled OR while duration is 0:00!
+    var dlReady = !isGenerating && dlEnabled && hasNonZeroDuration;
     var dlPt = dlBtn ? getPointCoords(dlBtn) : { x: 0, y: 0, vw: window.innerWidth || 1, vh: window.innerHeight || 1 };
 
     return JSON.stringify({
       pausedNow: didPause,
       isGenerating: isGenerating,
       hasNonZeroDuration: hasNonZeroDuration,
-      hasAudioReady: hasAudioReady,
+      durationText: durInfo.totalText,
+      durationSeconds: effectiveDurSec,
+      hasFreshAudio: hasFreshAudio,
       downloadReady: dlReady,
       downloadEnabled: dlEnabled,
       x: dlPt.x,
@@ -2161,8 +2463,8 @@
   }
 
   /**
-   * 100%-reliable direct WAV/audio export straight from AI Studio's <audio> element or
-   * window.__flowraBlobStore via window.StudioDownloadBridge — bypasses broken mobile download buttons!
+   * Direct WAV/audio export fallback via window.StudioDownloadBridge — strictly exports ONLY a
+   * FRESH post-Run <audio> element or post-Run cached audio Blob (never stale pre-Run blobs!).
    */
   function aiStudioDirectExportAudioBlob() {
     try {
@@ -2170,10 +2472,11 @@
         return JSON.stringify({ ok: false, reason: 'StudioDownloadBridge unavailable' });
       }
 
+      var baseline = window.__flowraAiStudioRunBaseline || { oldAudioSrcs: {}, oldBlobKeys: {} };
       var targetSrc = '';
       var cachedBlob = null;
 
-      // Layer 1: Inspect live <audio> elements in DOM (including Shadow DOM)
+      // Layer 1: Inspect live <audio> elements in DOM for a FRESH post-Run audio source
       var audioEls = queryAllDeep('audio');
       for (var i = audioEls.length - 1; i >= 0; i--) {
         var a = audioEls[i];
@@ -2182,19 +2485,20 @@
           var sn = a.querySelector('source');
           if (sn) s = sn.src || sn.getAttribute('src') || '';
         }
-        if (s && (s.indexOf('blob:') === 0 || s.indexOf('data:audio') === 0 || s.indexOf('data:application/octet-stream') === 0 || s.indexOf('http') === 0)) {
+        if (s && !baseline.oldAudioSrcs[s] && (s.indexOf('blob:') === 0 || s.indexOf('data:audio') === 0 || s.indexOf('data:application/octet-stream') === 0 || s.indexOf('http') === 0)) {
           targetSrc = s;
           break;
         }
       }
 
-      // Layer 2: Check window.__flowraBlobStore for the newest cached audio Blob
+      // Layer 2: Check window.__flowraBlobStore for the newest FRESH post-Run audio Blob
       if (!targetSrc && window.__flowraBlobStore) {
         var keys = Object.keys(window.__flowraBlobStore);
         for (var k = keys.length - 1; k >= 0; k--) {
           var keyUrl = keys[k];
+          if (baseline.oldBlobKeys[keyUrl]) continue;
           var b = window.__flowraBlobStore[keyUrl];
-          if (b && typeof b.size === 'number' && b.size > 1024) {
+          if (b && typeof b.size === 'number' && b.size > 4096) {
             var bt = (b.type || '').toLowerCase();
             if (bt.indexOf('audio/') === 0 || bt.indexOf('wav') !== -1 || bt.indexOf('mpeg') !== -1 || bt.indexOf('ogg') !== -1 || bt === '' || bt === 'application/octet-stream') {
               targetSrc = keyUrl;
@@ -2206,7 +2510,7 @@
       }
 
       if (!targetSrc && !cachedBlob) {
-        return JSON.stringify({ ok: false, reason: 'No audio src or cached audio blob found yet' });
+        return JSON.stringify({ ok: false, reason: 'No fresh post-Run audio blob found yet' });
       }
 
       var outFileName = 'ai_studio_tts_' + Date.now() + '.wav';
@@ -3612,11 +3916,17 @@
     return JSON.stringify({
       ok: ok && cur.length >= Math.min(10, text.trim().length),
       textLength: cur.length,
+      tag: (box.tagName || '').toLowerCase(),
       x: pt.x,
       y: pt.y,
       vw: pt.vw,
       vh: pt.vh
     });
+  }
+
+  function arenaPastePromptFromBuffer() {
+    var text = payloadBufferConsume('arena_prompt');
+    return arenaPastePrompt(text);
   }
 
   function findArenaAttachPlusButton(composerRoot) {
@@ -4027,14 +4337,24 @@
     }
   }
 
+  function arenaAttachImagesFromBuffer(mode) {
+    var jsonStr = payloadBufferConsume('arena_images');
+    return arenaAttachBase64Images(jsonStr, mode);
+  }
+
   window.__FlowraTtsBot = {
     __version: BOT_VERSION,
+    // Chunked payload transfer buffer (for 80KB-500KB prompts/SRTs/images)
+    payloadBufferReset: payloadBufferReset,
+    payloadBufferAppend: payloadBufferAppend,
     // Claude
     inspectClaudeState: inspectClaudeState,
     claudeInspectComposer: claudeInspectComposer,
     claudeTriggerFileUpload: claudeTriggerFileUpload,
     claudeClickUploadFileMenuItem: claudeClickUploadFileMenuItem,
     claudeTypePrompt: claudeTypePrompt,
+    claudeTypePromptFromBuffer: claudeTypePromptFromBuffer,
+    claudeBlurKeyboard: claudeBlurKeyboard,
     claudeClickSendButton: claudeClickSendButton,
     claudeSubmitWithEnter: claudeSubmitWithEnter,
     // AI Studio
@@ -4055,6 +4375,7 @@
     aiStudioPickStyleOption: aiStudioPickStyleOption,
     aiStudioPasteScript: aiStudioPasteScript,
     aiStudioInspectSpeechBoxAndRun: aiStudioInspectSpeechBoxAndRun,
+    aiStudioResetBeforeRun: aiStudioResetBeforeRun,
     aiStudioClickRunButton: aiStudioClickRunButton,
     aiStudioInspectAudioAndPause: aiStudioInspectAudioAndPause,
     aiStudioClickDownloadAudio: aiStudioClickDownloadAudio,
@@ -4081,10 +4402,12 @@
     arenaSelectModelInPicker: arenaSelectModelInPicker,
     arenaEnsureCodeModality: arenaEnsureCodeModality,
     arenaPastePrompt: arenaPastePrompt,
+    arenaPastePromptFromBuffer: arenaPastePromptFromBuffer,
     arenaTriggerFileUpload: arenaTriggerFileUpload,
     arenaClickUploadMenuOption: arenaClickUploadMenuOption,
     arenaInspectAttachment: arenaInspectAttachment,
     arenaAttachBase64Images: arenaAttachBase64Images,
+    arenaAttachImagesFromBuffer: arenaAttachImagesFromBuffer,
     arenaClickSendButton: arenaClickSendButton
   };
 })();

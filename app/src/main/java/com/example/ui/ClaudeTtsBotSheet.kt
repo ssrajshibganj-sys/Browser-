@@ -369,7 +369,7 @@ fun ClaudeTtsBotSheet(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "Video ${state.videoNumber} · ${state.targetVoiceName} · ${state.arenaTargetModel} · v10",
+                            text = "Video ${state.videoNumber} · ${state.targetVoiceName} · ${state.arenaTargetModel} · v11",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,

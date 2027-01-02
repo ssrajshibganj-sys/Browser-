@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.inputmethod.InputMethodManager
 import android.webkit.WebView
 import com.example.BrowserService
 import com.example.PwaWebViewPool
@@ -88,7 +89,7 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
         const val AI_STUDIO_DEFAULT_URL = "https://aistudio.google.com/prompts/new_chat"
         const val GEMINI_DEFAULT_URL = "https://gemini.google.com/app"
         const val ARENA_DEFAULT_URL = "https://arena.ai"
-        private const val BOT_JS_VERSION = 10
+        private const val BOT_JS_VERSION = 11
         private const val BOT_PREFS_NAME = "flowra_bot_prefs"
         private const val KEY_CLAUDE_PROMPT_SCRIPT = "claude_prompt_script"
         private const val KEY_ARENA_MAIN_PROMPT = "arena_main_prompt"
@@ -912,12 +913,18 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                 )
 
                 if (customPrompt.isNotBlank()) {
-                    val quotedPrompt = JSONObject.quote(customPrompt)
                     var typedOk = false
                     for (attempt in 0 until 6) {
                         ensureBotScriptInjected(claudeWebView)
-                        val typeRes = evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeTypePrompt($quotedPrompt)")
+                        val typeRes = if (customPrompt.length > 8000) {
+                            sendPayloadToJsBuffer(claudeWebView, "claude_prompt", customPrompt)
+                            evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeTypePromptFromBuffer()")
+                        } else {
+                            val quotedPrompt = JSONObject.quote(customPrompt)
+                            evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeTypePrompt($quotedPrompt)")
+                        }
                         if (typeRes?.optBoolean("ok", false) == true) {
+                            delay(300L)
                             val verifyComp = evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeInspectComposer($quotedPdfName)")
                             if ((verifyComp?.optInt("promptLength", 0) ?: 0) >= customPrompt.length.coerceAtMost(6)) {
                                 typedOk = true
@@ -926,6 +933,7 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                         }
                         if (typeRes != null && typeRes.optDouble("x", 0.0) > 0.0 && attempt >= 1) {
                             copyToAndroidClipboard(customPrompt)
+                            ensureTabFocusedForTouch(webViewManager, claudeTabId)
                             performNativeWebViewTap(claudeWebView, typeRes)
                             delay(250L)
                             performNativeSelectAllAndPaste(claudeWebView)
@@ -943,12 +951,16 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                         return@launch
                     }
                     appendLog("Pasted Claude Script (${customPrompt.length} chars) into Claude.")
-                    delay(500L)
+                    // Dismiss soft keyboard cleanly so the orange Send arrow button is fully unobstructed & never shifts
+                    evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeBlurKeyboard()")
+                    hideSoftKeyboard(claudeWebView)
+                    delay(550L)
                 }
 
-                // Wait for Claude's upward arrow Send button to become enabled (large 20+ MB PDFs may take up to ~45s) & click it!
+                // Wait for Claude's orange upward-arrow (↑) Send button to become enabled & click it (ZERO Enter/Backspace spam!)
                 var sentOk = false
                 var uploadWaitTicks = 0
+                var loggedOrangeButtonOnce = false
                 for (attempt in 0 until 75) {
                     ensureBotScriptInjected(claudeWebView)
                     val preComp = evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeInspectComposer($quotedPdfName)")
@@ -965,10 +977,23 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                         continue
                     }
 
+                    // Keep soft keyboard hidden so native touch coordinates match the orange Send button 1:1
+                    if (attempt % 3 == 0) {
+                        evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeBlurKeyboard()")
+                        hideSoftKeyboard(claudeWebView)
+                        delay(180L)
+                    }
+
                     val sendRes = evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeClickSendButton()")
                     val clickedSend = sendRes?.optBoolean("ok", false) == true
+                    if (sendRes != null && !loggedOrangeButtonOnce && sendRes.optDouble("x", 0.0) > 0.0) {
+                        loggedOrangeButtonOnce = true
+                        val colorTag = if (sendRes.optBoolean("isOrange", false)) "orange ↑" else "Send"
+                        appendLog("Located Claude $colorTag button at (${sendRes.optDouble("x", 0.0).toInt()}, ${sendRes.optDouble("y", 0.0).toInt()}) [disabled=${sendRes.optBoolean("disabled", false)}].")
+                    }
+
                     if (clickedSend) {
-                        delay(850L)
+                        delay(900L)
                         val postState = inspectClaude(claudeWebView)
                         val postComp = evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeInspectComposer($quotedPdfName)")
                         val startedStreaming = postState?.optBoolean("isStreaming", false) == true
@@ -981,10 +1006,12 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                             break
                         }
                         if (sendRes != null && sendRes.optDouble("x", 0.0) > 0.0) {
-                            appendLog("Retrying Claude Send arrow with native touch tap...")
+                            appendLog("Tapping Claude orange Send button directly via native touch...")
                             ensureTabFocusedForTouch(webViewManager, claudeTabId)
+                            hideSoftKeyboard(claudeWebView)
+                            delay(150L)
                             performNativeWebViewTap(claudeWebView, sendRes)
-                            delay(950L)
+                            delay(1000L)
                             val postNative = inspectClaude(claudeWebView)
                             val postNativeComp = evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeInspectComposer($quotedPdfName)")
                             val nativePath = postNativeComp?.optString("pathname", "") ?: ""
@@ -998,32 +1025,11 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                             }
                         }
                     }
-
-                    // Layer 3 fallback: Enter key submit if Send arrow didn't respond (after 2 attempts & not disabled)
-                    val isDisabled = sendRes?.optBoolean("disabled", false) == true
-                    if (!isDisabled && attempt >= 2 && attempt % 3 == 2) {
-                        appendLog("Trying Enter submit fallback in Claude composer...")
-                        evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeSubmitWithEnter()")
-                        ensureTabFocusedForTouch(webViewManager, claudeTabId)
-                        performNativeEnterKey(claudeWebView)
-                        delay(950L)
-                        val postEnter = inspectClaude(claudeWebView)
-                        val postEnterComp = evalBotJson(claudeWebView, "window.__FlowraTtsBot.claudeInspectComposer($quotedPdfName)")
-                        val enterPath = postEnterComp?.optString("pathname", "") ?: ""
-                        if (postEnter?.optBoolean("isStreaming", false) == true ||
-                            (customPrompt.isNotBlank() && (postEnterComp?.optInt("promptLength", 1) ?: 1) == 0) ||
-                            (postEnter?.optInt("messageCount", 0) ?: 0) > baselineMsgCount ||
-                            (baselinePathname.contains("/new") && enterPath.contains("/chat/"))
-                        ) {
-                            sentOk = true
-                            break
-                        }
-                    }
                     delay(1000L)
                 }
 
                 if (!sentOk) {
-                    failBot("Uploaded PDF & prompt to Claude, but could not trigger the Send arrow button.")
+                    failBot("Uploaded PDF & prompt to Claude, but could not trigger the orange Send arrow button.")
                     return@launch
                 }
                 _state.update { it.copy(resumeCheckpoint = BotCheckpoint.CLAUDE_SENT) }
@@ -1614,8 +1620,10 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
         appendLog("Verified: Script (${script.length} chars) pasted into speech block.")
         delay(500L)
 
-        // Step 10: Click bottom-right "Run" button
+        // Step 10: Snapshot pre-Run audio state & click bottom-right "Run" button
         updateStep(BotStep.CLICKING_RUN, "Tapping bottom-right Run button...")
+        ensureBotScriptInjected(aiWebView)
+        evalBotJson(aiWebView, "window.__FlowraTtsBot.aiStudioResetBeforeRun()")
         var runStarted = false
         for (attempt in 0 until 12) {
             ensureBotScriptInjected(aiWebView)
@@ -1631,7 +1639,7 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                 break
             }
             if (res?.optBoolean("ok", false) == true) {
-                delay(700L)
+                delay(750L)
                 val postCheck = evalBotJson(aiWebView, "window.__FlowraTtsBot.aiStudioInspectSpeechBoxAndRun()")
                 if (postCheck?.optBoolean("isRunningNow", false) == true || postCheck?.optBoolean("runEnabled", true) == false) {
                     runStarted = true
@@ -1639,8 +1647,9 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                 }
                 if (res.optDouble("x", 0.0) > 0.0) {
                     appendLog("Escalating Run tap via native touch...")
+                    ensureTabFocusedForTouch(webViewManager, aiTabId)
                     performNativeWebViewTap(aiWebView, res)
-                    delay(750L)
+                    delay(800L)
                     val postNative = evalBotJson(aiWebView, "window.__FlowraTtsBot.aiStudioInspectSpeechBoxAndRun()")
                     if (postNative?.optBoolean("isRunningNow", false) == true || postNative?.optBoolean("runEnabled", true) == false) {
                         runStarted = true
@@ -1659,52 +1668,98 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
             failBot("Script pasted, but bottom-right Run button stayed disabled or was not found.")
             return
         }
-        appendLog("Clicked Run! Monitoring TTS audio generation and auto-pausing playback...")
+        appendLog("Clicked Run! Waiting for FULL voice generation & active Download button...")
 
-        // Step 11: Wait for audio generation to finish while immediately pausing auto-play sound!
-        updateStep(BotStep.WAITING_AND_PAUSING_AUDIO, "Generating voice (auto-pausing audio playback)...")
+        // Step 11: Auto-pause playback silently & WAIT until full voice synthesis finishes AND Download (↓) is ACTIVE!
+        updateStep(BotStep.WAITING_AND_PAUSING_AUDIO, "Generating full voice (auto-pausing playback, waiting for Download button)...")
         var sawGenerating = false
+        var sawFreshOrPaused = false
         var readyStableTicks = 0
+        var lastDurationSec = 0
+        var lastDurationText = "0:00"
         var loggedPauseOnce = false
+        var audioFullyReady = false
 
-        // Wait up to ~7 minutes for long scripts to finish TTS synthesis
+        // Wait up to ~8 minutes for long scripts to finish full TTS synthesis
         for (tick in 0 until 600) {
-            delay(700L)
+            delay(800L)
             ensureBotScriptInjected(aiWebView)
             val audioState = evalBotJson(aiWebView, "window.__FlowraTtsBot.aiStudioInspectAudioAndPause()") ?: continue
             val pausedNow = audioState.optBoolean("pausedNow", false)
             val isGenerating = audioState.optBoolean("isGenerating", false)
             val downloadReady = audioState.optBoolean("downloadReady", false)
+            val downloadEnabled = audioState.optBoolean("downloadEnabled", false)
+            val durationSec = audioState.optInt("durationSeconds", 0)
+            val durationText = audioState.optString("durationText", "0:00")
+            val hasFreshAudio = audioState.optBoolean("hasFreshAudio", false)
 
-            if (pausedNow && !loggedPauseOnce) {
-                loggedPauseOnce = true
-                appendLog("Auto-paused TTS audio playback silently.")
+            if (pausedNow) {
+                sawFreshOrPaused = true
+                if (!loggedPauseOnce) {
+                    loggedPauseOnce = true
+                    appendLog("Auto-paused TTS audio playback silently — waiting for full voice & active Download button...")
+                }
             }
+            if (hasFreshAudio) {
+                sawFreshOrPaused = true
+            }
+
             if (isGenerating) {
                 sawGenerating = true
                 readyStableTicks = 0
-                if (tick % 10 == 0) {
+                lastDurationSec = durationSec
+                lastDurationText = durationText
+                if (tick % 8 == 0) {
+                    val durHint = if (durationSec > 0) " · $durationText" else ""
                     _state.update {
-                        it.copy(statusMessage = "Generating Algenib (Friendly) voice... (${(tick * 700) / 1000}s)")
+                        it.copy(statusMessage = "Generating Algenib voice$durHint... (${(tick * 800) / 1000}s)")
                     }
                 }
                 continue
             }
 
-            // Generation finished once downloadReady is true for 2 ticks (after generating or after initial 3s grace)
-            if (downloadReady && (sawGenerating || tick >= 4)) {
-                readyStableTicks++
-                if (readyStableTicks >= 2) {
-                    appendLog("TTS audio ready! Triggering Download button...")
+            // NEVER proceed unless:
+            // 1. Not generating (!isGenerating — Stop turned back into Run)
+            // 2. Circled bottom-left Download (↓) button is genuinely ENABLED (downloadEnabled == true)
+            // 3. Duration > 0:00 AND stopped growing for 4 consecutive checks (~3.2s)
+            // 4. We observed generating/fresh-audio/pause OR at least 10 seconds (tick >= 12) elapsed after Run!
+            val readyGate = downloadReady && downloadEnabled && durationSec > 0 &&
+                (sawGenerating || sawFreshOrPaused || tick >= 12)
+
+            if (readyGate) {
+                if (durationSec == lastDurationSec) {
+                    readyStableTicks++
+                } else {
+                    lastDurationSec = durationSec
+                    lastDurationText = durationText
+                    readyStableTicks = 1
+                }
+                if (readyStableTicks >= 4) {
+                    audioFullyReady = true
+                    appendLog("Full voice ready ($lastDurationText) & Download button is active! Clicking Download...")
                     break
                 }
             } else {
                 readyStableTicks = 0
+                if (durationSec > 0) {
+                    lastDurationSec = durationSec
+                    lastDurationText = durationText
+                }
+                if (tick % 8 == 4) {
+                    _state.update {
+                        it.copy(statusMessage = "Waiting for voice to finish & Download button to activate... (${(tick * 800) / 1000}s)")
+                    }
+                }
             }
         }
 
-        // Step 12: Download generated WAV via Download button OR direct <audio>/blob export via StudioDownloadBridge!
-        updateStep(BotStep.DOWNLOADING_AUDIO, "Downloading generated audio file...")
+        if (!audioFullyReady) {
+            failBot("Timed out waiting for AI Studio voice generation to finish and activate the Download button.")
+            return
+        }
+
+        // Step 12: Click the active bottom-left Download (↓) button & wait until WAV download 100% finishes BEFORE switching to Gemini!
+        updateStep(BotStep.DOWNLOADING_AUDIO, "Clicking Download button & waiting for WAV to finish saving...")
         val deferred = CompletableDeferred<BotCompletedDownload>()
         audioDownloadDeferred = deferred
         awaitingAudioDownload = true
@@ -1724,7 +1779,7 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                 val dlRes = evalBotJson(aiWebView, "window.__FlowraTtsBot.aiStudioClickDownloadAudio()")
                 if (dlRes?.optBoolean("ok", false) == true) {
                     downloadTriggered = true
-                    val result = withTimeoutOrNull(4500L) { deferred.await() }
+                    val result = withTimeoutOrNull(5500L) { deferred.await() }
                     if (result != null) {
                         completedDownload = result
                         break
@@ -1732,7 +1787,7 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                     // Check if clicking Download opened a submenu ("Download WAV")
                     val subRes = evalBotJson(aiWebView, "window.__FlowraTtsBot.aiStudioClickDownloadAudio()")
                     if (subRes?.optBoolean("clickedSubmenu", false) == true) {
-                        val subWait = withTimeoutOrNull(4500L) { deferred.await() }
+                        val subWait = withTimeoutOrNull(5500L) { deferred.await() }
                         if (subWait != null) {
                             completedDownload = subWait
                             break
@@ -1740,37 +1795,37 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                     }
                 }
 
-                // 100%-reliable Direct <audio>/Blob Export fallback via StudioDownloadBridge!
-                if (!triedDirectBlobExport || attempt == 2) {
+                // Native touch tap directly on the circled Download (↓) button
+                if (dlRes != null && dlRes.optDouble("x", 0.0) > 0.0) {
+                    appendLog("Tapping AI Studio Download button via native touch...")
+                    ensureTabFocusedForTouch(webViewManager, aiTabId)
+                    performNativeWebViewTap(aiWebView, dlRes)
+                    val resultNative = withTimeoutOrNull(7500L) { deferred.await() }
+                    if (resultNative != null) {
+                        completedDownload = resultNative
+                        break
+                    }
+                }
+
+                // Fallback AFTER real Download button attempts: export ONLY fresh post-Run <audio>/Blob via StudioDownloadBridge
+                if (attempt >= 1 && (!triedDirectBlobExport || attempt == 3)) {
                     triedDirectBlobExport = true
                     val directRes = evalBotJson(aiWebView, "window.__FlowraTtsBot.aiStudioDirectExportAudioBlob()")
                     if (directRes?.optBoolean("ok", false) == true) {
                         downloadTriggered = true
-                        appendLog("Exporting TTS audio directly (${directRes.optString("mode", "blob")}) via Flowra DownloadBridge...")
-                        val directWait = withTimeoutOrNull(14000L) { deferred.await() }
+                        appendLog("Exporting fresh TTS audio (${directRes.optString("mode", "blob")}) via Flowra DownloadBridge...")
+                        val directWait = withTimeoutOrNull(16000L) { deferred.await() }
                         if (directWait != null) {
                             completedDownload = directWait
                             break
                         }
                     }
                 }
-
-                // Secondary native touch tap on Download button
-                if (dlRes != null && dlRes.optDouble("x", 0.0) > 0.0) {
-                    appendLog("Retrying Download button with native touch tap...")
-                    ensureTabFocusedForTouch(webViewManager, aiTabId)
-                    performNativeWebViewTap(aiWebView, dlRes)
-                    val resultNative = withTimeoutOrNull(7000L) { deferred.await() }
-                    if (resultNative != null) {
-                        completedDownload = resultNative
-                        break
-                    }
-                }
-                delay(700L)
+                delay(800L)
             }
 
             if (completedDownload == null && downloadTriggered) {
-                completedDownload = withTimeoutOrNull(25000L) { deferred.await() }
+                completedDownload = withTimeoutOrNull(30000L) { deferred.await() }
             }
         } finally {
             awaitingAudioDownload = false
@@ -1778,12 +1833,12 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
         }
 
         if (completedDownload == null) {
-            failBot("Generated TTS audio in AI Studio, but could not save the WAV file.")
+            failBot("Voice finished generating, but could not save the WAV file from AI Studio's Download button.")
             return
         }
 
         _state.update { it.copy(resumeCheckpoint = BotCheckpoint.AUDIO_DOWNLOADED) }
-        appendLog("Audio downloaded: ${completedDownload.fileName} (${(completedDownload.sizeBytes / 1024L).coerceAtLeast(1L)} KB). Switching to Gemini...")
+        appendLog("Audio downloaded: ${completedDownload.fileName} (${(completedDownload.sizeBytes / 1024L).coerceAtLeast(1L)} KB). Now switching to Gemini...")
 
         // =====================================================================
         // STAGE B: GOOGLE GEMINI (gemini.google.com) -> "Srt file" -> UPLOAD WAV -> JSON COPY
@@ -2307,43 +2362,54 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
         }
         delay(450L)
 
-        // Step 23: Paste full SRT/JSON immediately followed by the user's Main Prompt!
+        // Step 23: Paste full SRT/JSON immediately followed by the user's Main Prompt via CHUNKED JS transfer (never stalls on 80KB-200KB SRTs!)
         val mainPrompt = _state.value.arenaMainPrompt.trim()
         val combinedArenaText = if (mainPrompt.isNotBlank()) {
             "${srtOrJsonText.trim()}\n\n$mainPrompt"
         } else {
             srtOrJsonText.trim()
         }
-        val quotedCombined = JSONObject.quote(combinedArenaText)
         updateStep(
             BotStep.PASTING_ARENA_PROMPT,
             if (mainPrompt.isNotBlank()) "Pasting SRT/JSON + Main Prompt into Arena.ai..." else "Pasting SRT/JSON into Arena.ai..."
         )
+        appendLog("Transferring ${combinedArenaText.length} chars (SRT/JSON + Main Prompt) to Arena.ai in safe chunks...")
 
         var pastedOk = false
+        val minExpectedLen = combinedArenaText.length.coerceAtMost(200)
         for (attempt in 0 until 6) {
             ensureBotScriptInjected(arenaWebView)
-            val pasteRes = evalBotJson(arenaWebView, "window.__FlowraTtsBot.arenaPastePrompt($quotedCombined)")
+            val pasteRes = if (combinedArenaText.length > 8000) {
+                sendPayloadToJsBuffer(arenaWebView, "arena_prompt", combinedArenaText)
+                evalBotJson(arenaWebView, "window.__FlowraTtsBot.arenaPastePromptFromBuffer()")
+            } else {
+                val quotedCombined = JSONObject.quote(combinedArenaText)
+                evalBotJson(arenaWebView, "window.__FlowraTtsBot.arenaPastePrompt($quotedCombined)")
+            }
             if (pasteRes?.optBoolean("ok", false) == true) {
+                // Wait 400ms so React settles & verify React did NOT clear the controlled <textarea>
+                delay(400L)
                 val verifySt = evalBotJson(arenaWebView, "window.__FlowraTtsBot.arenaInspectState($safeModel)")
-                if ((verifySt?.optInt("promptLength", 0) ?: 0) >= combinedArenaText.length.coerceAtMost(20)) {
+                if ((verifySt?.optInt("promptLength", 0) ?: 0) >= minExpectedLen) {
                     pastedOk = true
                     break
                 }
             }
-            if (pasteRes != null && pasteRes.optDouble("x", 0.0) > 0.0 && attempt >= 1) {
+            if (pasteRes != null && pasteRes.optDouble("x", 0.0) > 0.0) {
+                appendLog("Using native Android clipboard paste fallback into Arena.ai composer...")
                 copyToAndroidClipboard(combinedArenaText)
+                ensureTabFocusedForTouch(webViewManager, arenaTabId)
                 performNativeWebViewTap(arenaWebView, pasteRes)
-                delay(250L)
+                delay(300L)
                 performNativeSelectAllAndPaste(arenaWebView)
-                delay(500L)
+                delay(650L)
                 val verifyNative = evalBotJson(arenaWebView, "window.__FlowraTtsBot.arenaInspectState($safeModel)")
-                if ((verifyNative?.optInt("promptLength", 0) ?: 0) >= combinedArenaText.length.coerceAtMost(20)) {
+                if ((verifyNative?.optInt("promptLength", 0) ?: 0) >= minExpectedLen) {
                     pastedOk = true
                     break
                 }
             }
-            delay(500L)
+            delay(550L)
         }
 
         if (!pastedOk) {
@@ -2408,14 +2474,14 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
             val quotedFirstName = JSONObject.quote(readyImages.first().fileName)
             var attachedOk = false
 
-            // Engine 1 (Zero file-picker, 100% reliable): Direct Base64 DataTransfer -> <input type="file"> & Paste/Drop
+            // Engine 1 (Zero file-picker, 100% reliable): Chunked Base64 DataTransfer -> <input type="file"> & Paste/Drop
             val base64Json = BotPdfPageHelper.buildBase64JsonForArenaImages(readyImages)
             if (!base64Json.isNullOrBlank()) {
-                val quotedBase64Json = JSONObject.quote(base64Json)
                 ensureBotScriptInjected(arenaWebView)
+                sendPayloadToJsBuffer(arenaWebView, "arena_images", base64Json)
                 val directFiRes = evalBotJson(
                     arenaWebView,
-                    "window.__FlowraTtsBot.arenaAttachBase64Images($quotedBase64Json, 'file_input')"
+                    "window.__FlowraTtsBot.arenaAttachImagesFromBuffer('file_input')"
                 )
                 if (directFiRes?.optBoolean("ok", false) == true) {
                     appendLog("Injected $imgCount image(s) directly (${directFiRes.optString("method", "file_input")}). Checking Arena previews...")
@@ -2432,9 +2498,10 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                 }
                 if (!attachedOk) {
                     ensureBotScriptInjected(arenaWebView)
+                    sendPayloadToJsBuffer(arenaWebView, "arena_images", base64Json)
                     val pasteDropRes = evalBotJson(
                         arenaWebView,
-                        "window.__FlowraTtsBot.arenaAttachBase64Images($quotedBase64Json, 'paste_drop')"
+                        "window.__FlowraTtsBot.arenaAttachImagesFromBuffer('paste_drop')"
                     )
                     if (pasteDropRes?.optBoolean("ok", false) == true) {
                         appendLog("Tried direct image paste/drop into Arena composer (${pasteDropRes.optString("method", "paste")})...")
@@ -2697,23 +2764,40 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
                 val now = SystemClock.uptimeMillis()
                 webView.dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_A, 0, KeyEvent.META_CTRL_ON))
                 webView.dispatchKeyEvent(KeyEvent(now, now + 20, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_A, 0, KeyEvent.META_CTRL_ON))
-                delay(60L)
+                delay(70L)
                 val pasteTime = SystemClock.uptimeMillis()
                 webView.dispatchKeyEvent(KeyEvent(pasteTime, pasteTime, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_PASTE, 0))
                 webView.dispatchKeyEvent(KeyEvent(pasteTime, pasteTime + 20, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_PASTE, 0))
+                delay(90L)
+                // Also try Ctrl+V in case KEYCODE_PASTE was ignored by Chromium textarea
+                val ctrlVTime = SystemClock.uptimeMillis()
+                webView.dispatchKeyEvent(KeyEvent(ctrlVTime, ctrlVTime, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_V, 0, KeyEvent.META_CTRL_ON))
+                webView.dispatchKeyEvent(KeyEvent(ctrlVTime, ctrlVTime + 20, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_V, 0, KeyEvent.META_CTRL_ON))
             } catch (_: Exception) {
             }
         }
 
-    private suspend fun performNativeEnterKey(webView: WebView) =
+    private suspend fun hideSoftKeyboard(webView: WebView) =
         withContext(Dispatchers.Main.immediate) {
             try {
-                val now = SystemClock.uptimeMillis()
-                webView.dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER, 0))
-                webView.dispatchKeyEvent(KeyEvent(now, now + 25, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER, 0))
+                val imm = appContext.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                imm?.hideSoftInputFromWindow(webView.windowToken, 0)
             } catch (_: Exception) {
             }
         }
+
+    private suspend fun sendPayloadToJsBuffer(webView: WebView, bufferKey: String, payload: String) {
+        val safeKey = JSONObject.quote(bufferKey)
+        evaluateRawJs(webView, "window.__FlowraTtsBot.payloadBufferReset($safeKey)")
+        val chunkSize = 12_000
+        var idx = 0
+        while (idx < payload.length) {
+            val end = (idx + chunkSize).coerceAtMost(payload.length)
+            val safeChunk = JSONObject.quote(payload.substring(idx, end))
+            evaluateRawJs(webView, "window.__FlowraTtsBot.payloadBufferAppend($safeKey, $safeChunk)")
+            idx = end
+        }
+    }
 
     private fun findOrFailClaudeTab(webViewManager: WebViewManager): Int? {
         val claudeTab = webViewManager.tabsState.value.firstOrNull { isClaudeUrl(it.url) }
@@ -2767,21 +2851,23 @@ class ClaudeTtsBotManager private constructor(private val appContext: Context) {
     }
 
     private suspend fun evaluateRawJs(webView: WebView, script: String): String =
-        withContext(Dispatchers.Main.immediate) {
-            suspendCancellableCoroutine { cont ->
-                try {
-                    webView.evaluateJavascript(script) { value ->
-                        if (cont.isActive) {
-                            cont.resume(value ?: "null")
+        withTimeoutOrNull(12_000L) {
+            withContext(Dispatchers.Main.immediate) {
+                suspendCancellableCoroutine { cont ->
+                    try {
+                        webView.evaluateJavascript(script) { value ->
+                            if (cont.isActive) {
+                                cont.resume(value ?: "null")
+                            }
                         }
-                    }
-                } catch (_: Exception) {
-                    if (cont.isActive) {
-                        cont.resume("null")
+                    } catch (_: Exception) {
+                        if (cont.isActive) {
+                            cont.resume("null")
+                        }
                     }
                 }
             }
-        }
+        } ?: "null"
 
     private fun updateStep(step: BotStep, message: String) {
         _state.update {
